@@ -1,0 +1,136 @@
+"""Source code hosting adapters: GitLab (self-hosted / SaaS) and GitHub (GHE / github.com)."""
+from __future__ import annotations
+
+from typing import Any
+
+from workstation.config import AccountConfig, Credential
+from workstation.http import JsonTransport
+from workstation.schema import WorkstationItem, clean_snippet
+
+
+def _gitlab_mr_item(acc: AccountConfig, row: dict[str, Any]) -> WorkstationItem:
+    iid = str(row.get("iid", row.get("id", "")))
+    state = str(row.get("state", ""))
+    author = str((row.get("author") or {}).get("username", ""))
+    ref = str((row.get("references") or {}).get("full", f"!{iid}"))
+    return WorkstationItem(
+        id=f"!{iid}",
+        domain="code",
+        account=acc.id,
+        provider=acc.provider,
+        title=str(row.get("title", "")),
+        subtitle=ref,
+        author=author,
+        ts=str(row.get("updated_at", "")),
+        url=str(row.get("web_url", "")),
+        snippet=clean_snippet(str(row.get("description") or ""), acc.max_snippet_chars),
+        badges=(state,) if state else (),
+    )
+
+
+def _github_pr_item(acc: AccountConfig, row: dict[str, Any]) -> WorkstationItem:
+    num = str(row.get("number", ""))
+    state = str(row.get("state", ""))
+    author = str((row.get("user") or {}).get("login", ""))
+    return WorkstationItem(
+        id=f"#{num}",
+        domain="code",
+        account=acc.id,
+        provider=acc.provider,
+        title=str(row.get("title", "")),
+        subtitle=f"PR #{num} · {state}" if state else f"PR #{num}",
+        author=author,
+        ts=str(row.get("updated_at", "")),
+        url=str(row.get("html_url", "")),
+        snippet=clean_snippet(str(row.get("body") or ""), acc.max_snippet_chars),
+        badges=(state,) if state else (),
+    )
+
+
+def run_code(
+    acc: AccountConfig,
+    cred: Credential,
+    transport: JsonTransport,
+    action: str,
+    *,
+    query: str = "",
+    item_id: str = "",
+    limit: int = 20,
+) -> list[WorkstationItem]:
+    if acc.provider == "gitlab":
+        if action == "repos":
+            rows = transport.request_json(
+                acc,
+                cred,
+                "GET",
+                "/api/v4/projects",
+                params={"membership": "true", "search": query, "per_page": str(limit)},
+            )
+            return [
+                WorkstationItem(
+                    id=str(p.get("id", "")),
+                    domain="code",
+                    account=acc.id,
+                    provider=acc.provider,
+                    title=str(p.get("path_with_namespace", p.get("name", ""))),
+                    subtitle=str(p.get("default_branch", "")),
+                    ts=str(p.get("last_activity_at", "")),
+                    url=str(p.get("web_url", "")),
+                    snippet=clean_snippet(str(p.get("description") or ""), acc.max_snippet_chars),
+                )
+                for p in (rows if isinstance(rows, list) else [])
+                if isinstance(p, dict)
+            ]
+        if action == "prs":
+            params = {"state": "opened", "scope": "all", "per_page": str(limit)}
+            if query:
+                params["search"] = query
+            rows = transport.request_json(acc, cred, "GET", "/api/v4/merge_requests", params=params)
+            return [_gitlab_mr_item(acc, r) for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)]
+        if action == "pr":
+            if not item_id or "!" not in item_id:
+                raise ValueError("gitlab pr requires --id <project_id>!<mr_iid>")
+            proj, _, iid = item_id.partition("!")
+            row = transport.request_json(acc, cred, "GET", f"/api/v4/projects/{proj}/merge_requests/{iid}")
+            return [_gitlab_mr_item(acc, row)] if isinstance(row, dict) else []
+    elif acc.provider == "github":
+        if action == "repos":
+            if query:
+                data = transport.request_json(
+                    acc, cred, "GET", "/search/repositories", params={"q": query, "per_page": str(limit)}
+                )
+                rows = data.get("items") or []
+            else:
+                rows = transport.request_json(
+                    acc, cred, "GET", "/user/repos", params={"sort": "updated", "per_page": str(limit)}
+                )
+            return [
+                WorkstationItem(
+                    id=str(p.get("full_name", p.get("id", ""))),
+                    domain="code",
+                    account=acc.id,
+                    provider=acc.provider,
+                    title=str(p.get("full_name", "")),
+                    subtitle=str(p.get("default_branch", "")),
+                    ts=str(p.get("updated_at", "")),
+                    url=str(p.get("html_url", "")),
+                    snippet=clean_snippet(str(p.get("description") or ""), acc.max_snippet_chars),
+                )
+                for p in (rows if isinstance(rows, list) else [])
+                if isinstance(p, dict)
+            ]
+        if action == "prs":
+            q = f"is:pr is:open {query}".strip()
+            data = transport.request_json(
+                acc, cred, "GET", "/search/issues", params={"q": q, "per_page": str(limit)}
+            )
+            return [_github_pr_item(acc, r) for r in (data.get("items") or []) if isinstance(r, dict)]
+        if action == "pr":
+            if not item_id or "#" not in item_id:
+                raise ValueError("github pr requires --id <owner>/<repo>#<number>")
+            repo, _, num = item_id.partition("#")
+            row = transport.request_json(acc, cred, "GET", f"/repos/{repo}/pulls/{num}")
+            return [_github_pr_item(acc, row)] if isinstance(row, dict) else []
+    else:
+        raise ValueError(f"Unsupported code provider: {acc.provider!r}")
+    raise ValueError(f"Unsupported code action {action!r} for provider {acc.provider!r}")

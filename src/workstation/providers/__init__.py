@@ -1,0 +1,290 @@
+"""Domain dispatch and multi-account fan-out for EVI Workstation."""
+from __future__ import annotations
+
+import imaplib
+import ssl
+import time
+import urllib.parse
+from typing import Any
+
+from workstation.config import AccountConfig, ConfigError, Credential, WorkstationConfig
+from workstation.http import JsonTransport, TransportError, UrllibTransport
+from workstation.providers.chat import run_chat
+from workstation.providers.code import run_code
+from workstation.providers.mail import run_mail
+from workstation.providers.tracker import run_tracker
+from workstation.providers.wiki import NOTION_VERSION, run_wiki
+from workstation.schema import WorkstationItem, WorkstationResponse
+
+PROVIDER_CATALOG: dict[str, tuple[str, ...]] = {
+    "tracker": ("jira_dc", "jira_cloud", "gitlab_issues", "github_issues"),
+    "wiki": ("confluence_dc", "confluence_cloud", "notion"),
+    "chat": ("rocketchat", "slack", "telegram"),
+    "mail": ("msgraph", "gmail", "imap"),
+    "code": ("gitlab", "github"),
+}
+
+
+def _dispatch_one(
+    acc: AccountConfig,
+    cred: Credential,
+    transport: JsonTransport,
+    action: str,
+    *,
+    query: str = "",
+    item_id: str = "",
+    channel: str = "",
+    to: str = "",
+    subject: str = "",
+    title: str = "",
+    body: str = "",
+    limit: int = 20,
+) -> list[WorkstationItem]:
+    if acc.domain == "tracker":
+        return run_tracker(acc, cred, transport, action, query=query, item_id=item_id, body=body, limit=limit)
+    if acc.domain == "wiki":
+        return run_wiki(acc, cred, transport, action, query=query, item_id=item_id, title=title, body=body, limit=limit)
+    if acc.domain == "chat":
+        return run_chat(acc, cred, transport, action, channel=channel, query=query, body=body, limit=limit)
+    if acc.domain == "mail":
+        return run_mail(
+            acc, cred, transport, action, query=query, item_id=item_id, to=to, subject=subject, body=body, limit=limit
+        )
+    if acc.domain == "code":
+        return run_code(acc, cred, transport, action, query=query, item_id=item_id, limit=limit)
+    raise ValueError(f"Unknown domain: {acc.domain!r}")
+
+
+def execute_domain(
+    cfg: WorkstationConfig,
+    domain: str,
+    action: str,
+    *,
+    account: str | None = None,
+    query: str = "",
+    item_id: str = "",
+    channel: str = "",
+    to: str = "",
+    subject: str = "",
+    title: str = "",
+    body: str = "",
+    limit: int = 20,
+    transport: JsonTransport | None = None,
+) -> WorkstationResponse:
+    """Run a domain action across one account, default account, or all accounts ('all')."""
+    tx: JsonTransport = transport or UrllibTransport()
+    try:
+        targets = cfg.resolve_accounts(domain, account)
+    except ConfigError as exc:
+        return WorkstationResponse(ok=False, domain=domain, action=action, account=account or "", error=str(exc))
+
+    all_items: list[WorkstationItem] = []
+    errors: dict[str, str] = {}
+    for acc in targets:
+        try:
+            cred = cfg.load_credential(acc.auth_ref)
+            items = _dispatch_one(
+                acc,
+                cred,
+                tx,
+                action,
+                query=query,
+                item_id=item_id,
+                channel=channel,
+                to=to,
+                subject=subject,
+                title=title,
+                body=body,
+                limit=limit,
+            )
+            all_items.extend(items)
+        except (ConfigError, TransportError, ValueError, PermissionError, OSError) as exc:
+            errors[acc.id] = str(exc)
+
+    label = account if account else (targets[0].id if len(targets) == 1 else "all")
+    meta: dict[str, Any] = {"accounts_queried": [a.id for a in targets]}
+    if errors:
+        meta["account_errors"] = errors
+    if errors and not all_items:
+        joined = "; ".join(f"{k}: {v}" for k, v in errors.items())
+        return WorkstationResponse(ok=False, domain=domain, action=action, account=label, meta=meta, error=joined)
+
+    truncated = len(all_items) > limit and len(targets) > 1
+    return WorkstationResponse(
+        ok=True,
+        domain=domain,
+        action=action,
+        account=label,
+        items=tuple(all_items),
+        meta=meta,
+        truncated=truncated,
+    )
+
+
+def workstation_status(cfg: WorkstationConfig) -> WorkstationResponse:
+    """Return UI-ready overview of all configured accounts and credential readiness (no secrets)."""
+    items: list[WorkstationItem] = []
+    for acc in cfg.accounts.values():
+        ready = cfg.has_credential(acc.auth_ref)
+        badges: tuple[str, ...] = (acc.provider, acc.mode, "ready" if ready else "missing_creds")
+        if acc.default:
+            badges = (*badges, "default")
+        items.append(
+            WorkstationItem(
+                id=acc.id,
+                domain=acc.domain,
+                account=acc.id,
+                provider=acc.provider,
+                title=acc.display_name,
+                subtitle=f"{acc.domain} · {acc.base_url}",
+                url=acc.base_url if acc.base_url.startswith("https://") else "",
+                badges=badges,
+                extra={"ready": ready, "mode": acc.mode, "default": acc.default, "has_ca_bundle": bool(acc.ca_bundle)},
+            )
+        )
+    return WorkstationResponse(
+        ok=True,
+        domain="workstation",
+        action="status",
+        account="all",
+        items=tuple(items),
+        meta={"supported_providers": {k: list(v) for k, v in PROVIDER_CATALOG.items()}},
+    )
+
+
+def _classify_ping_error(exc: Exception) -> str:
+    if isinstance(exc, ConfigError):
+        return "missing_creds"
+    msg = str(exc).lower()
+    if "certificate" in msg or "ssl" in msg or "tls" in msg:
+        return "tls_error"
+    if "http 401" in msg or "http 403" in msg or "unauthorized" in msg or "invalid_auth" in msg:
+        return "auth_error"
+    if "http " in msg:
+        return "http_error"
+    return "network_error"
+
+
+def _probe_account(acc: AccountConfig, cred: Credential, transport: JsonTransport) -> str:
+    """Execute a lightweight read-only identity/health check and return a safe identity string."""
+    p = acc.provider
+    if p in {"jira_dc", "jira_cloud"}:
+        ver = "3" if p == "jira_cloud" else "2"
+        data = transport.request_json(acc, cred, "GET", f"/rest/api/{ver}/myself")
+        return str(data.get("displayName") or data.get("emailAddress") or data.get("name") or "ok")
+    if p in {"confluence_dc", "confluence_cloud"}:
+        prefix = "/wiki/rest/api" if p == "confluence_cloud" else "/rest/api"
+        data = transport.request_json(acc, cred, "GET", f"{prefix}/user/current")
+        return str(data.get("displayName") or data.get("username") or "ok")
+    if p == "notion":
+        data = transport.request_json(
+            acc, cred, "GET", "/v1/users/me", extra_headers={"Notion-Version": NOTION_VERSION}
+        )
+        return str(data.get("name") or data.get("id") or "ok")
+    if p == "rocketchat":
+        data = transport.request_json(acc, cred, "GET", "/api/v1/me")
+        return str(data.get("username") or data.get("name") or "ok")
+    if p == "slack":
+        data = transport.request_json(acc, cred, "GET", "/auth.test")
+        if data.get("ok") is False:
+            raise TransportError(f"Slack auth.test failed: {data.get('error', 'unknown')}")
+        return str(data.get("user") or data.get("team") or "ok")
+    if p == "telegram":
+        data = transport.request_json(acc, cred, "GET", f"/bot{cred.token}/getMe")
+        if data.get("ok") is False:
+            raise TransportError(f"Telegram getMe failed: {data.get('description', 'unknown')}")
+        res = data.get("result") or {}
+        return str(res.get("username") or res.get("first_name") or "ok")
+    if p == "msgraph":
+        data = transport.request_json(
+            acc, cred, "GET", "/me", params={"$select": "displayName,mail,userPrincipalName"}
+        )
+        return str(data.get("mail") or data.get("userPrincipalName") or data.get("displayName") or "ok")
+    if p == "gmail":
+        data = transport.request_json(acc, cred, "GET", "/gmail/v1/users/me/profile")
+        return str(data.get("emailAddress") or "ok")
+    if p == "imap":
+        parsed = urllib.parse.urlsplit(acc.base_url)
+        if parsed.scheme != "imaps" or not parsed.hostname:
+            raise TransportError(f"IMAP account {acc.id!r} requires imaps://<host>[:port]")
+        ctx = ssl.create_default_context(cafile=acc.ca_bundle) if acc.ca_bundle else ssl.create_default_context()
+        with imaplib.IMAP4_SSL(parsed.hostname, parsed.port or 993, ssl_context=ctx, timeout=acc.timeout_sec) as conn:
+            conn.login(cred.username, cred.password)
+            conn.noop()
+        return cred.username
+    if p in {"gitlab", "gitlab_issues"}:
+        data = transport.request_json(acc, cred, "GET", "/api/v4/user")
+        return str(data.get("username") or data.get("name") or "ok")
+    if p in {"github", "github_issues"}:
+        data = transport.request_json(acc, cred, "GET", "/user")
+        return str(data.get("login") or data.get("name") or "ok")
+    raise ValueError(f"Unsupported provider for ping: {p!r}")
+
+
+def workstation_ping(
+    cfg: WorkstationConfig, *, account: str | None = None, transport: JsonTransport | None = None
+) -> WorkstationResponse:
+    """Live read-only connectivity and auth check across one or all configured accounts."""
+    tx: JsonTransport = transport or UrllibTransport()
+    if account and account != "all":
+        acc = cfg.accounts.get(account)
+        if acc is None:
+            return WorkstationResponse(
+                ok=False, domain="workstation", action="ping", account=account, error=f"Unknown account {account!r}"
+            )
+        targets = [acc]
+    else:
+        targets = list(cfg.accounts.values())
+
+    items: list[WorkstationItem] = []
+    healthy = 0
+    failed = 0
+    for acc in targets:
+        started = time.monotonic()
+        try:
+            cred = cfg.load_credential(acc.auth_ref)
+            identity = _probe_account(acc, cred, tx)
+            latency_ms = int((time.monotonic() - started) * 1000)
+            healthy += 1
+            items.append(
+                WorkstationItem(
+                    id=acc.id,
+                    domain=acc.domain,
+                    account=acc.id,
+                    provider=acc.provider,
+                    title=acc.display_name,
+                    subtitle=f"OK ({latency_ms}ms) · {identity}",
+                    author=identity,
+                    url=acc.base_url if acc.base_url.startswith("https://") else "",
+                    badges=(acc.provider, "ok"),
+                    extra={"ok": True, "latency_ms": latency_ms, "identity": identity, "status": "ok"},
+                )
+            )
+        except (ConfigError, TransportError, ValueError, OSError) as exc:
+            latency_ms = int((time.monotonic() - started) * 1000)
+            failed += 1
+            err_kind = _classify_ping_error(exc)
+            items.append(
+                WorkstationItem(
+                    id=acc.id,
+                    domain=acc.domain,
+                    account=acc.id,
+                    provider=acc.provider,
+                    title=acc.display_name,
+                    subtitle=f"{err_kind} ({latency_ms}ms)",
+                    url=acc.base_url if acc.base_url.startswith("https://") else "",
+                    snippet=str(exc),
+                    badges=(acc.provider, err_kind),
+                    extra={"ok": False, "latency_ms": latency_ms, "status": err_kind, "error": str(exc)},
+                )
+            )
+
+    return WorkstationResponse(
+        ok=(failed == 0),
+        domain="workstation",
+        action="ping",
+        account=account or "all",
+        items=tuple(items),
+        meta={"healthy": healthy, "failed": failed, "total": len(targets)},
+        error=f"{failed} of {len(targets)} account(s) failed ping" if failed else None,
+    )

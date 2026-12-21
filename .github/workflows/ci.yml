@@ -1,0 +1,19 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.18"
+      - run: uv sync --python 3.12
+      - run: .venv/bin/ruff check src skills tests
+      - run: .venv/bin/mypy --strict src tests
+      - run: .venv/bin/pytest -v

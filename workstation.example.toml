@@ -1,0 +1,94 @@
+# Copy to workstation.toml (gitignored) and place matching credentials in .creds/<auth_ref>.json (chmod 600).
+# Multiple accounts per domain are supported simultaneously; use --account <id> or --account all.
+
+[defaults]
+timeout_sec = 15
+max_response_bytes = 524288
+max_snippet_chars = 600
+
+# --- Issue Trackers (domain = "tracker") ---
+[accounts.corp_jira]
+domain = "tracker"
+provider = "jira_dc"                # jira_dc | jira_cloud | gitlab_issues | github_issues
+label = "Corp Jira"
+base_url = "https://jira.corp.internal"
+ca_bundle = "/etc/ssl/certs/corp-ca.pem"
+auth_ref = "corp_jira"              # .creds/corp_jira.json -> {"type": "bearer", "token": "..."} or {"type": "basic", "username": "...", "password": "..."}
+mode = "read_only"                  # read_only | draft | read_write
+default = true
+
+# --- Knowledge Bases / Wikis (domain = "wiki") ---
+[accounts.corp_confluence]
+domain = "wiki"
+provider = "confluence_dc"          # confluence_dc | confluence_cloud | notion
+label = "Corp Confluence"
+base_url = "https://wiki.corp.internal"
+ca_bundle = "/etc/ssl/certs/corp-ca.pem"
+auth_ref = "corp_confluence"
+mode = "read_only"
+default = true
+
+[accounts.team_notion]
+domain = "wiki"
+provider = "notion"
+label = "Team Notion"
+base_url = "https://api.notion.com"
+auth_ref = "team_notion"            # {"type": "bearer", "token": "ntn_..."}
+mode = "read_only"
+
+# --- Messengers (domain = "chat") ---
+[accounts.corp_rc]
+domain = "chat"
+provider = "rocketchat"             # rocketchat | slack | telegram
+label = "Corp Rocket.Chat"
+base_url = "https://chat.corp.internal"
+ca_bundle = "/etc/ssl/certs/corp-ca.pem"
+auth_ref = "corp_rc"                # {"type": "rocketchat", "user_id": "...", "token": "..."}
+mode = "read_only"
+default = true
+
+[accounts.partner_slack]
+domain = "chat"
+provider = "slack"
+label = "Partner Slack"
+base_url = "https://slack.com/api"
+auth_ref = "partner_slack"          # {"type": "bearer", "token": "xoxb-..."}
+mode = "read_only"
+
+# --- Email (domain = "mail") ---
+[accounts.corp_outlook]
+domain = "mail"
+provider = "msgraph"                # msgraph | gmail | imap
+label = "Corp Outlook"
+base_url = "https://graph.microsoft.com/v1.0"
+auth_ref = "corp_outlook"           # {"type": "bearer", "token": "..."}
+mode = "read_only"
+default = true
+
+[accounts.corp_imap]
+domain = "mail"
+provider = "imap"
+label = "On-Prem Exchange IMAP"
+base_url = "imaps://mail.corp.internal:993"
+ca_bundle = "/etc/ssl/certs/corp-ca.pem"
+auth_ref = "corp_imap"              # {"type": "basic", "username": "user@corp.internal", "password": "..."}
+mode = "read_only"
+
+# --- Source Code Hosting (domain = "code") ---
+[accounts.corp_gitlab]
+domain = "code"
+provider = "gitlab"                 # gitlab | github
+label = "Corp GitLab"
+base_url = "https://gitlab.corp.internal"
+ca_bundle = "/etc/ssl/certs/corp-ca.pem"
+auth_ref = "corp_gitlab"            # {"type": "header", "header": "PRIVATE-TOKEN", "token": "..."}
+mode = "read_only"
+default = true
+
+[accounts.github]
+domain = "code"
+provider = "github"
+label = "GitHub"
+base_url = "https://api.github.com"
+auth_ref = "github"                 # {"type": "bearer", "token": "ghp_..."}
+mode = "read_only"

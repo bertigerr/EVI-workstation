@@ -1,0 +1,19 @@
+# Python / caches
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Local credentials and private company config (NEVER commit)
+.creds/
+workstation.toml
+workstation.local.toml
+*.pem
+*.key
+*.crt
+.env
+.env.*

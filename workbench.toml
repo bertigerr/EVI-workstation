@@ -1,0 +1,13 @@
+[workbench]
+id = "workstation"
+name = "Corporate Workstation"
+default_profile = "text_only"
+
+[toolbox]
+broker_skills = ["workstation", "tracker", "wiki", "chat", "mail", "code"]
+
+[security]
+sandbox = "bwrap"
+secrets_dir = ".creds"
+# Populate with your corporate/SaaS API hostnames when egress enforcement is enabled.
+egress_allowlist = []

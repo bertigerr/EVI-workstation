@@ -1,0 +1,461 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from workstation import SCHEMA_VERSION
+from workstation.cli import run_cli
+from workstation.config import AccountConfig, ConfigError, Credential, PermissionModeError, WorkstationConfig
+from workstation.http import TransportError, UrllibTransport, build_auth_headers, build_url
+from workstation.providers import execute_domain, workstation_status
+
+
+class FakeTransport:
+    def __init__(self, responses: dict[tuple[str, str, str], Any]) -> None:
+        self.responses = responses
+        self.calls: list[tuple[str, str, str, dict[str, str] | None, dict[str, Any] | None]] = []
+
+    def request_json(
+        self,
+        account: AccountConfig,
+        cred: Credential,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, str] | None = None,
+        body: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
+        allow_read_post: bool = False,
+        required_mode: str = "read_write",
+    ) -> Any:
+        if method.upper() not in {"GET", "HEAD"} and not (method.upper() == "POST" and allow_read_post):
+            account.require_mode(required_mode)
+        self.calls.append((account.id, method, path, params, body))
+        key = (account.id, method, path)
+        if key not in self.responses:
+            raise TransportError(f"Unmocked call: {key}")
+        val = self.responses[key]
+        if isinstance(val, Exception):
+            raise val
+        return val
+
+
+def _seed_workspace(tmp_path: Path) -> Path:
+    cfg = tmp_path / "workstation.toml"
+    cfg.write_text(
+        """
+[accounts.corp_jira]
+domain = "tracker"
+provider = "jira_dc"
+label = "Corp Jira"
+base_url = "https://jira.corp.internal"
+auth_ref = "corp_jira"
+default = true
+
+[accounts.corp_confluence]
+domain = "wiki"
+provider = "confluence_dc"
+label = "Corp Wiki"
+base_url = "https://wiki.corp.internal"
+auth_ref = "corp_confluence"
+default = true
+
+[accounts.team_notion]
+domain = "wiki"
+provider = "notion"
+label = "Team Notion"
+base_url = "https://api.notion.com"
+auth_ref = "team_notion"
+
+[accounts.corp_rc]
+domain = "chat"
+provider = "rocketchat"
+base_url = "https://chat.corp.internal"
+auth_ref = "corp_rc"
+default = true
+
+[accounts.partner_slack]
+domain = "chat"
+provider = "slack"
+base_url = "https://slack.com/api"
+auth_ref = "partner_slack"
+
+[accounts.corp_outlook]
+domain = "mail"
+provider = "msgraph"
+base_url = "https://graph.microsoft.com/v1.0"
+auth_ref = "corp_outlook"
+default = true
+
+[accounts.corp_gitlab]
+domain = "code"
+provider = "gitlab"
+base_url = "https://gitlab.corp.internal"
+auth_ref = "corp_gitlab"
+default = true
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    creds = tmp_path / ".creds"
+    creds.mkdir()
+    (creds / "corp_jira.json").write_text(json.dumps({"type": "bearer", "token": "secret-jira"}))
+    (creds / "corp_confluence.json").write_text(json.dumps({"type": "bearer", "token": "secret-conf"}))
+    (creds / "team_notion.json").write_text(json.dumps({"type": "bearer", "token": "secret-notion"}))
+    (creds / "corp_rc.json").write_text(json.dumps({"type": "rocketchat", "user_id": "u1", "token": "secret-rc"}))
+    (creds / "partner_slack.json").write_text(json.dumps({"type": "bearer", "token": "secret-slack"}))
+    (creds / "corp_outlook.json").write_text(json.dumps({"type": "bearer", "token": "secret-outlook"}))
+    (creds / "corp_gitlab.json").write_text(
+        json.dumps({"type": "header", "header": "PRIVATE-TOKEN", "token": "secret-gl"})
+    )
+    return tmp_path
+
+
+def test_credential_repr_and_security_guards(tmp_path: Path) -> None:
+    cred = Credential(type="bearer", token="super-secret-value")
+    assert "super-secret-value" not in repr(cred)
+
+    acc = AccountConfig(
+        id="local", domain="tracker", provider="jira_dc", base_url="http://jira.internal", auth_ref="local"
+    )
+    with pytest.raises(TransportError, match="insecure http://"):
+        build_url(acc, "/rest/api/2/search")
+
+    secure_acc = AccountConfig(
+        id="corp", domain="tracker", provider="jira_dc", base_url="https://jira.internal", auth_ref="corp"
+    )
+    with pytest.raises(PermissionModeError, match="read_only"):
+        UrllibTransport().request_json(secure_acc, cred, "POST", "/rest/api/2/issue", body={"a": 1})
+
+    rc_headers = build_auth_headers(Credential(type="rocketchat", user_id="u42", token="tok"))
+    assert rc_headers == {"X-Auth-Token": "tok", "X-User-Id": "u42"}
+
+    cfg = WorkstationConfig.load(root=tmp_path)
+    with pytest.raises(ConfigError):
+        cfg.cred_path("../escape")
+
+
+def test_multi_account_wiki_fanout_and_partial_error(tmp_path: Path) -> None:
+    root = _seed_workspace(tmp_path)
+    cfg = WorkstationConfig.load(root=root)
+    tx = FakeTransport(
+        {
+            ("corp_confluence", "GET", "/rest/api/search"): {
+                "results": [
+                    {
+                        "content": {
+                            "id": "101",
+                            "title": "VPN Setup",
+                            "space": {"key": "INFRA"},
+                            "_links": {"webui": "/display/INFRA/VPN"},
+                        },
+                        "excerpt": "<p>Use corporate CA</p>",
+                    }
+                ]
+            },
+            ("team_notion", "POST", "/v1/search"): {
+                "results": [
+                    {
+                        "object": "page",
+                        "id": "n-1",
+                        "url": "https://notion.so/n-1",
+                        "last_edited_time": "2026-12-01T10:00:00Z",
+                        "properties": {"Name": {"type": "title", "title": [{"plain_text": "Team Roadmap"}]}},
+                    }
+                ]
+            },
+        }
+    )
+
+    resp = execute_domain(cfg, "wiki", "search", account="all", query="VPN", transport=tx)
+    assert resp.ok is True
+    assert resp.schema == SCHEMA_VERSION
+    assert len(resp.items) == 2
+    assert {i.provider for i in resp.items} == {"confluence_dc", "notion"}
+    assert resp.items[0].url == "https://wiki.corp.internal/display/INFRA/VPN"
+    assert resp.items[0].snippet == "Use corporate CA"
+    assert resp.items[1].title == "Team Roadmap"
+
+    # Partial failure: one wiki unreachable still returns items from the healthy wiki + account_errors metadata
+    tx_partial = FakeTransport(
+        {
+            ("corp_confluence", "GET", "/rest/api/search"): TransportError("VPN timeout"),
+            ("team_notion", "POST", "/v1/search"): tx.responses[("team_notion", "POST", "/v1/search")],
+        }
+    )
+    partial = execute_domain(cfg, "wiki", "search", account="all", query="VPN", transport=tx_partial)
+    assert partial.ok is True
+    assert len(partial.items) == 1
+    assert "corp_confluence" in partial.meta["account_errors"]
+
+
+def test_all_five_domains_normalized_envelope(tmp_path: Path) -> None:
+    root = _seed_workspace(tmp_path)
+    tx = FakeTransport(
+        {
+            ("corp_jira", "GET", "/rest/api/2/issue/ENG-42"): {
+                "key": "ENG-42",
+                "fields": {
+                    "summary": "Add corp CA bundle",
+                    "status": {"name": "In Progress"},
+                    "priority": {"name": "High"},
+                    "assignee": {"displayName": "Alice"},
+                    "updated": "2026-12-18T00:00:00Z",
+                    "description": "Support self-signed corporate CA",
+                },
+            },
+            ("corp_rc", "GET", "/api/v1/channels.history"): {
+                "messages": [{"_id": "m1", "rid": "room1", "msg": "Deploy green", "u": {"username": "bob"}, "ts": "t1"}]
+            },
+            ("partner_slack", "GET", "/conversations.history"): {
+                "messages": [{"ts": "1700.1", "user": "U1", "text": "Synced with partner"}]
+            },
+            ("corp_outlook", "GET", "/me/messages"): {
+                "value": [
+                    {
+                        "id": "mail-1",
+                        "subject": "Q4 Review",
+                        "from": {"emailAddress": {"address": "boss@corp.internal"}},
+                        "receivedDateTime": "2026-12-18T08:00:00Z",
+                        "bodyPreview": "Please review metrics",
+                        "isRead": False,
+                        "webLink": "https://outlook.office.com/mail/1",
+                    }
+                ]
+            },
+            ("corp_gitlab", "GET", "/api/v4/merge_requests"): [
+                {
+                    "iid": 17,
+                    "title": "Fix SSO callback",
+                    "state": "opened",
+                    "author": {"username": "dev1"},
+                    "web_url": "https://gitlab.corp.internal/org/app/-/merge_requests/17",
+                    "description": "Handles corporate proxy header",
+                    "updated_at": "2026-12-18T07:00:00Z",
+                }
+            ],
+        }
+    )
+
+    code, r_jira = run_cli(["--root", str(root), "tracker", "get", "--id", "ENG-42"], transport=tx)
+    assert code == 0 and r_jira.items[0].id == "ENG-42" and r_jira.items[0].badges == ("In Progress", "High")
+
+    code, r_rc = run_cli(["--root", str(root), "chat", "history", "--channel", "room1"], transport=tx)
+    assert code == 0 and r_rc.items[0].provider == "rocketchat" and r_rc.items[0].author == "bob"
+
+    code, r_slack = run_cli(
+        ["--root", str(root), "chat", "history", "--account", "partner_slack", "--channel", "C123"], transport=tx
+    )
+    assert code == 0 and r_slack.items[0].provider == "slack"
+
+    code, r_mail = run_cli(["--root", str(root), "mail", "unread"], transport=tx)
+    assert code == 0 and r_mail.items[0].title == "Q4 Review" and "unread" in r_mail.items[0].badges
+
+    code, r_code = run_cli(["--root", str(root), "code", "prs"], transport=tx)
+    assert code == 0 and r_code.items[0].id == "!17" and r_code.items[0].provider == "gitlab"
+
+
+def test_workstation_status_and_skill_subprocess(tmp_path: Path) -> None:
+    root = _seed_workspace(tmp_path)
+    (root / ".creds" / "team_notion.json").unlink()  # simulate missing cred
+    cfg = WorkstationConfig.load(root=root)
+    status = workstation_status(cfg)
+    assert status.ok is True
+    by_id = {item.id: item for item in status.items}
+    assert by_id["corp_jira"].extra["ready"] is True
+    assert by_id["team_notion"].extra["ready"] is False
+    assert "secret-jira" not in status.to_json()
+
+    # Verify the native EVI skill entrypoint works via subprocess with zero external deps
+    repo_root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, "-I", str(repo_root / "skills" / "workstation" / "scripts" / "run.py"), "status"],
+        cwd=repo_root,
+        env={"EVI_WORKSTATION_ROOT": str(root)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    parsed = json.loads(proc.stdout)
+    assert parsed["schema"] == SCHEMA_VERSION
+    assert parsed["ok"] is True
+    assert parsed["count"] == 7
+
+
+def test_workstation_ping_classifies_ok_tls_auth_and_missing_creds(tmp_path: Path) -> None:
+    root = _seed_workspace(tmp_path)
+    (root / ".creds" / "team_notion.json").unlink()
+    tx = FakeTransport(
+        {
+            ("corp_jira", "GET", "/rest/api/2/myself"): {"displayName": "Alice"},
+            ("corp_confluence", "GET", "/rest/api/user/current"): TransportError(
+                "Network error talking to corp_confluence: [SSL: CERTIFICATE_VERIFY_FAILED]"
+            ),
+            ("corp_rc", "GET", "/api/v1/me"): {"username": "alice_rc"},
+            ("partner_slack", "GET", "/auth.test"): {"ok": False, "error": "invalid_auth"},
+            ("corp_outlook", "GET", "/me"): TransportError("HTTP 401 from corp_outlook: Expired token"),
+            ("corp_gitlab", "GET", "/api/v4/user"): {"username": "alice_gl"},
+        }
+    )
+
+    code, resp = run_cli(["--root", str(root), "workstation", "ping", "--account", "all"], transport=tx)
+    assert code == 1
+    assert resp.ok is False
+    assert resp.meta == {"healthy": 3, "failed": 4, "total": 7}
+
+    by_id = {item.id: item for item in resp.items}
+    assert by_id["corp_jira"].extra["status"] == "ok"
+    assert by_id["corp_jira"].author == "Alice"
+    assert by_id["corp_rc"].extra["status"] == "ok"
+    assert by_id["corp_gitlab"].extra["status"] == "ok"
+    assert by_id["corp_confluence"].extra["status"] == "tls_error"
+    assert by_id["partner_slack"].extra["status"] == "auth_error"
+    assert by_id["corp_outlook"].extra["status"] == "auth_error"
+    assert by_id["team_notion"].extra["status"] == "missing_creds"
+
+    # Single healthy account returns exit code 0
+    code_one, resp_one = run_cli(["--root", str(root), "workstation", "ping", "--account", "corp_jira"], transport=tx)
+    assert code_one == 0
+    assert resp_one.ok is True
+    assert resp_one.meta == {"healthy": 1, "failed": 0, "total": 1}
+
+
+def test_draft_mode_guards_and_safe_draft_creation(tmp_path: Path) -> None:
+    root = _seed_workspace(tmp_path)
+    # All seeded accounts default to read_only -> draft must be blocked
+    tx = FakeTransport({})
+    code_ro, resp_ro = run_cli(
+        ["--root", str(root), "mail", "draft", "--to", "a@b.com", "--subject", "Hi", "--body", "Test"], transport=tx
+    )
+    assert code_ro == 1
+    assert resp_ro.ok is False
+    assert resp_ro.error and "read_only" in resp_ro.error
+
+    # Enable draft mode on Outlook, Gmail, Jira, Rocket.Chat, Confluence
+    (root / "workstation.toml").write_text(
+        """
+[accounts.corp_outlook]
+domain = "mail"
+provider = "msgraph"
+base_url = "https://graph.microsoft.com/v1.0"
+auth_ref = "corp_outlook"
+mode = "draft"
+default = true
+
+[accounts.personal_gmail]
+domain = "mail"
+provider = "gmail"
+base_url = "https://gmail.googleapis.com"
+auth_ref = "corp_outlook"
+mode = "draft"
+
+[accounts.corp_jira]
+domain = "tracker"
+provider = "jira_dc"
+base_url = "https://jira.corp.internal"
+auth_ref = "corp_jira"
+mode = "draft"
+default = true
+
+[accounts.corp_rc]
+domain = "chat"
+provider = "rocketchat"
+base_url = "https://chat.corp.internal"
+auth_ref = "corp_rc"
+mode = "draft"
+default = true
+
+[accounts.corp_confluence]
+domain = "wiki"
+provider = "confluence_dc"
+base_url = "https://wiki.corp.internal"
+auth_ref = "corp_confluence"
+mode = "draft"
+default = true
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    tx_draft = FakeTransport(
+        {
+            ("corp_outlook", "POST", "/me/messages"): {
+                "id": "draft-ms-1",
+                "subject": "Weekly Sync",
+                "webLink": "https://outlook.office.com/mail/drafts/1",
+            },
+            ("personal_gmail", "POST", "/gmail/v1/users/me/drafts"): {"id": "draft-gm-1"},
+        }
+    )
+
+    code, r_ms = run_cli(
+        [
+            "--root",
+            str(root),
+            "mail",
+            "draft",
+            "--to",
+            "team@corp.internal",
+            "--subject",
+            "Weekly Sync",
+            "--body",
+            "Notes",
+        ],
+        transport=tx_draft,
+    )
+    assert code == 0 and r_ms.items[0].id == "draft-ms-1"
+    assert r_ms.items[0].extra["draft"] is True and r_ms.items[0].extra["sent"] is False
+
+    code, r_gm = run_cli(
+        [
+            "--root",
+            str(root),
+            "mail",
+            "draft",
+            "--account",
+            "personal_gmail",
+            "--to",
+            "friend@example.com",
+            "--subject",
+            "Hello",
+            "--body",
+            "Draft body",
+        ],
+        transport=tx_draft,
+    )
+    assert code == 0 and r_gm.items[0].id == "draft-gm-1"
+    assert r_gm.items[0].extra["sent"] is False
+
+    code, r_tr = run_cli(
+        ["--root", str(root), "tracker", "draft-comment", "--id", "ENG-42", "--body", "Looks good"],
+        transport=tx_draft,
+    )
+    assert code == 0 and "needs_approval" in r_tr.items[0].badges and r_tr.items[0].extra["sent"] is False
+
+    code, r_ch = run_cli(
+        ["--root", str(root), "chat", "draft", "--channel", "general", "--body", "Release ready"],
+        transport=tx_draft,
+    )
+    assert code == 0 and "needs_approval" in r_ch.items[0].badges and r_ch.items[0].extra["sent"] is False
+
+    code, r_wk = run_cli(
+        ["--root", str(root), "wiki", "draft", "--title", "Runbook", "--body", "Step 1"],
+        transport=tx_draft,
+    )
+    assert code == 0 and r_wk.items[0].title == "Runbook" and r_wk.items[0].extra["sent"] is False
+
+    # Draft mode still blocks arbitrary read_write mutations
+    cfg = WorkstationConfig.load(root=root)
+    with pytest.raises(PermissionModeError, match="read_write"):
+        UrllibTransport().request_json(
+            cfg.accounts["corp_outlook"],
+            Credential(type="bearer", token="t"),
+            "POST",
+            "/me/sendMail",
+            body={},
+        )
