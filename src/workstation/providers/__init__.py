@@ -125,8 +125,10 @@ def workstation_status(cfg: WorkstationConfig) -> WorkstationResponse:
     """Return UI-ready overview of all configured accounts and credential readiness (no secrets)."""
     items: list[WorkstationItem] = []
     for acc in cfg.accounts.values():
-        ready = cfg.has_credential(acc.auth_ref)
-        badges: tuple[str, ...] = (acc.provider, acc.mode, "ready" if ready else "missing_creds")
+        perm_issue = cfg.credential_permission_issue(acc.auth_ref)
+        ready = (not perm_issue) and cfg.has_credential(acc.auth_ref)
+        status_badge = "ready" if ready else ("insecure_creds" if perm_issue else "missing_creds")
+        badges: tuple[str, ...] = (acc.provider, acc.mode, status_badge)
         if acc.default:
             badges = (*badges, "default")
         items.append(
@@ -139,7 +141,13 @@ def workstation_status(cfg: WorkstationConfig) -> WorkstationResponse:
                 subtitle=f"{acc.domain} · {acc.base_url}",
                 url=acc.base_url if acc.base_url.startswith("https://") else "",
                 badges=badges,
-                extra={"ready": ready, "mode": acc.mode, "default": acc.default, "has_ca_bundle": bool(acc.ca_bundle)},
+                extra={
+                    "ready": ready,
+                    "mode": acc.mode,
+                    "default": acc.default,
+                    "has_ca_bundle": bool(acc.ca_bundle),
+                    "credential_issue": perm_issue,
+                },
             )
         )
     return WorkstationResponse(

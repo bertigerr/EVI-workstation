@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import ssl
 import urllib.error
 import urllib.parse
@@ -11,6 +12,67 @@ from typing import Any, Protocol
 
 from workstation import __version__
 from workstation.config import AccountConfig, Credential
+
+_PATH_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
+_SAFE_REPO_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+_DIGITS_RE = re.compile(r"^[0-9]{1,20}$")
+
+
+def safe_path_segment(value: str, label: str) -> str:
+    """Validate and URL-encode a single API path segment, blocking traversal and query/fragment injection."""
+    clean = value.strip()
+    if (
+        not clean
+        or clean in {".", ".."}
+        or "/" in clean
+        or "\\" in clean
+        or "?" in clean
+        or "#" in clean
+        or "%" in clean
+        or any(ord(ch) < 32 or ch.isspace() for ch in clean)
+        or not _PATH_SEG_RE.fullmatch(clean)
+    ):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    return urllib.parse.quote(clean, safe="")
+
+
+def safe_repo_slug(value: str, label: str = "repository") -> str:
+    """Validate an `<owner>/<repo>` slug and return a safely quoted path fragment."""
+    owner, sep, repo = value.strip().partition("/")
+    if not sep or "/" in repo or not _SAFE_REPO_PART_RE.fullmatch(owner) or not _SAFE_REPO_PART_RE.fullmatch(repo):
+        raise ValueError(f"Invalid {label} (expected owner/repo): {value!r}")
+    return f"{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}"
+
+
+def safe_numeric_id(value: str, label: str) -> str:
+    clean = value.strip()
+    if not _DIGITS_RE.fullmatch(clean):
+        raise ValueError(f"Invalid numeric {label}: {value!r}")
+    return clean
+
+
+def redact_credential_text(text: str, cred: Credential) -> str:
+    out = text
+    for secret in (cred.token, cred.password):
+        if secret and len(secret) >= 4:
+            out = out.replace(secret, "***REDACTED***")
+            out = out.replace(urllib.parse.quote(secret, safe=""), "***REDACTED***")
+    return out
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so custom headers (PRIVATE-TOKEN, X-Auth-Token, Authorization) never leak."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
 
 
 class TransportError(RuntimeError):
@@ -109,14 +171,23 @@ class UrllibTransport:
 
         req = urllib.request.Request(url, data=data, headers=headers, method=upper)  # noqa: S310
         ctx = build_ssl_context(account)
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ctx) if ctx is not None else urllib.request.HTTPHandler(),
+            _NoRedirectHandler(),
+        )
         try:
-            with urllib.request.urlopen(req, timeout=account.timeout_sec, context=ctx) as resp:  # noqa: S310
+            with opener.open(req, timeout=account.timeout_sec) as resp:  # noqa: S310
                 raw = resp.read(account.max_response_bytes + 1)
         except urllib.error.HTTPError as exc:
-            detail = exc.read(512).decode("utf-8", errors="replace").strip()
+            if 300 <= exc.code < 400:
+                raise TransportError(
+                    f"HTTP redirect ({exc.code}) blocked for {account.id} to prevent credential leakage"
+                ) from None
+            detail = redact_credential_text(exc.read(512).decode("utf-8", errors="replace").strip(), cred)
             raise TransportError(f"HTTP {exc.code} from {account.id}: {detail[:200]}") from None
         except urllib.error.URLError as exc:
-            raise TransportError(f"Network error talking to {account.id}: {exc.reason}") from None
+            reason = redact_credential_text(str(exc.reason), cred)
+            raise TransportError(f"Network error talking to {account.id}: {reason}") from None
 
         if len(raw) > account.max_response_bytes:
             raise TransportError(

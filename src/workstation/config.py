@@ -4,6 +4,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import stat
+import subprocess
+import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +16,12 @@ from typing import Any
 from workstation import DOMAINS, MODES
 
 ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_SAFE_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
+_SAFE_PASS_RE = re.compile(r"^[A-Za-z0-9._/@-]{1,200}$")
+_OP_URI_RE = re.compile(r"^op://[A-Za-z0-9._ -]{1,128}/[A-Za-z0-9._ -]{1,128}/[A-Za-z0-9._ -]{1,128}$")
+_SECRET_REF_SCHEMES = ("env://", "file://", "keyring://", "pass://", "op://", "systemd-creds://")
+_MAX_CRED_FILE_BYTES = 65_536
 
 
 class ConfigError(ValueError):
@@ -197,7 +207,10 @@ class WorkstationConfig:
     def cred_path(self, auth_ref: str) -> Path:
         if not ACCOUNT_ID_RE.match(auth_ref):
             raise ConfigError(f"Invalid auth_ref: {auth_ref!r}")
-        cand = (self.creds_dir / f"{auth_ref}.json").resolve()
+        raw_cand = self.creds_dir / f"{auth_ref}.json"
+        if raw_cand.is_symlink():
+            raise ConfigError(f"Credential file for {auth_ref!r} must not be a symlink: {raw_cand}")
+        cand = raw_cand.resolve()
         creds_resolved = self.creds_dir.resolve()
         if creds_resolved not in cand.parents:
             raise ConfigError(f"Credential path escapes creds_dir: {auth_ref!r}")
@@ -210,11 +223,37 @@ class WorkstationConfig:
         except (ConfigError, OSError, ValueError):
             return False
 
+    def credential_permission_issue(self, auth_ref: str) -> str:
+        """Return a short security warning if a credential file is missing strict 0600/ownership."""
+        try:
+            path = self.cred_path(auth_ref)
+        except ConfigError as exc:
+            return str(exc)
+        if path.is_symlink():
+            return "symlink_cred"
+        if not path.exists():
+            return ""
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return "unsafe_cred_file"
+        if os.name == "posix":
+            if st.st_uid != os.getuid():
+                return "wrong_owner"
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                return f"insecure_perms:{stat.S_IMODE(st.st_mode):04o}"
+        return ""
+
     def load_credential(self, auth_ref: str) -> Credential:
         path = self.cred_path(auth_ref)
-        if not path.is_file():
+        if path.is_symlink():
+            raise ConfigError(f"Credential file for {auth_ref!r} must not be a symlink: {path}")
+        if not path.exists():
             raise ConfigError(f"Missing credential file for {auth_ref!r}: {path}")
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw_text = _read_private_file_text(path)
+        try:
+            raw = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ConfigError(f"Invalid JSON in credential file for {auth_ref!r}: {exc.msg}") from None
         if not isinstance(raw, dict):
             raise ConfigError(f"Credential file for {auth_ref!r} must be a JSON object")
         ctype = str(raw.get("type", "bearer")).strip()
@@ -222,12 +261,107 @@ class WorkstationConfig:
             raise ConfigError(f"Unsupported credential type {ctype!r} for {auth_ref!r}")
         cred = Credential(
             type=ctype,
-            token=str(raw.get("token", "")),
-            username=str(raw.get("username", "")),
-            password=str(raw.get("password", "")),
-            user_id=str(raw.get("user_id", "")),
-            header=str(raw.get("header", "")),
+            token=_resolve_field_secret(str(raw.get("token", ""))),
+            username=_resolve_field_secret(str(raw.get("username", ""))),
+            password=_resolve_field_secret(str(raw.get("password", ""))),
+            user_id=_resolve_field_secret(str(raw.get("user_id", ""))),
+            header=str(raw.get("header", "")).strip(),
         )
         if not cred.is_configured:
             raise ConfigError(f"Incomplete credential fields for {auth_ref!r} (type={ctype!r})")
         return cred
+
+
+def _read_private_file_text(path: Path) -> str:
+    expanded = path.expanduser()
+    if expanded.is_symlink():
+        raise ConfigError(f"Secret file must not be a symlink: {expanded}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(expanded, flags)
+    except OSError as exc:
+        raise ConfigError(f"Cannot safely open secret file {expanded}: {exc}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ConfigError(f"Secret file must be a regular single-link file: {expanded}")
+        if os.name == "posix":
+            if st.st_uid != os.getuid():
+                raise ConfigError(f"Secret file {expanded} is not owned by the current user")
+            mode = stat.S_IMODE(st.st_mode)
+            if mode & 0o077:
+                raise ConfigError(
+                    f"Credential file {expanded} has overly permissive mode {mode:04o}; run chmod 600 {expanded}"
+                )
+        if st.st_size > _MAX_CRED_FILE_BYTES:
+            raise ConfigError(f"Credential file exceeds size limit: {expanded}")
+        data = os.read(fd, _MAX_CRED_FILE_BYTES + 1)
+        if len(data) > _MAX_CRED_FILE_BYTES:
+            raise ConfigError(f"Credential file exceeds size limit: {expanded}")
+        return data.decode("utf-8").strip()
+    finally:
+        os.close(fd)
+
+
+def _run_secret_cli(argv: list[str], label: str) -> str:
+    exe = shutil.which(argv[0])
+    if not exe:
+        raise ConfigError(f"{label} binary {argv[0]!r} is not installed")
+    try:
+        proc = subprocess.run(
+            [exe, *argv[1:]],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise ConfigError(f"{label} credential lookup failed") from None
+    if proc.returncode != 0:
+        raise ConfigError(f"{label} credential lookup failed (exit {proc.returncode})")
+    return proc.stdout.strip()
+
+
+def _resolve_field_secret(raw: str) -> str:
+    val = raw.strip()
+    if not val or not any(val.startswith(s) for s in _SECRET_REF_SCHEMES):
+        return val
+    if val.startswith("env://"):
+        var = val.removeprefix("env://").strip()
+        if not _ENV_VAR_RE.fullmatch(var):
+            raise ConfigError(f"Invalid env:// variable name: {var!r}")
+        return os.environ.get(var, "").strip()
+    if val.startswith("file://"):
+        return _read_private_file_text(Path(val.removeprefix("file://")))
+    if val.startswith("keyring://"):
+        svc, sep, acc = val.removeprefix("keyring://").partition("/")
+        if not sep or not _SAFE_SEG_RE.fullmatch(svc) or not _SAFE_SEG_RE.fullmatch(acc):
+            raise ConfigError("keyring:// must use keyring://<service>/<account>")
+        if sys.platform == "darwin":
+            return _run_secret_cli(["security", "find-generic-password", "-s", svc, "-a", acc, "-w"], "Keychain")
+        return _run_secret_cli(["secret-tool", "lookup", "service", svc, "account", acc], "Secret Service")
+    if val.startswith("pass://"):
+        entry = val.removeprefix("pass://").strip().lstrip("/")
+        if not entry or entry.startswith("-") or ".." in Path(entry).parts or not _SAFE_PASS_RE.fullmatch(entry):
+            raise ConfigError("Invalid pass:// secret reference")
+        out = _run_secret_cli(["pass", "show", "--", entry], "pass")
+        return out.splitlines()[0].strip() if out else ""
+    if val.startswith("op://"):
+        if not _OP_URI_RE.fullmatch(val):
+            raise ConfigError("Invalid op:// secret reference")
+        return _run_secret_cli(["op", "read", "--no-newline", val], "1Password CLI")
+    if val.startswith("systemd-creds://"):
+        target = val.removeprefix("systemd-creds://").strip()
+        if not target or ".." in Path(target).parts:
+            raise ConfigError("Invalid systemd-creds:// reference")
+        cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
+        if cred_dir and "/" not in target and _SAFE_SEG_RE.fullmatch(target):
+            return _read_private_file_text(Path(cred_dir) / target)
+        if target.startswith("/"):
+            p = Path(target)
+            if p.is_symlink() or not p.is_file():
+                raise ConfigError(f"Invalid systemd-creds path: {p}")
+            return _run_secret_cli(["systemd-creds", "decrypt", "--", str(p), "-"], "systemd-creds")
+        raise ConfigError("systemd-creds:// requires CREDENTIALS_DIRECTORY or absolute .cred path")
+    return val

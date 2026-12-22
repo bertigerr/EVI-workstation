@@ -4,10 +4,14 @@ from __future__ import annotations
 from typing import Any
 
 from workstation.config import AccountConfig, Credential
-from workstation.http import JsonTransport
+from workstation.http import JsonTransport, safe_path_segment
 from workstation.schema import WorkstationItem, clean_snippet
 
 NOTION_VERSION = "2022-06-28"
+
+
+def _escape_cql_string(raw: str) -> str:
+    return raw.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
 
 
 def _confluence_prefix(acc: AccountConfig) -> str:
@@ -107,7 +111,11 @@ def run_wiki(
     if acc.provider in {"confluence_dc", "confluence_cloud"}:
         prefix = _confluence_prefix(acc)
         if action == "search":
-            cql = query if "~" in query or "=" in query else f'type = page AND text ~ "{query}"'
+            cql = (
+                query
+                if "~" in query or "=" in query
+                else f'type = page AND text ~ "{_escape_cql_string(query)}"'
+            )
             data = transport.request_json(
                 acc, cred, "GET", f"{prefix}/search", params={"cql": cql, "limit": str(limit)}
             )
@@ -115,8 +123,9 @@ def run_wiki(
         if action == "get":
             if not item_id:
                 raise ValueError("wiki get requires --id <page_id>")
+            safe_id = safe_path_segment(item_id, "Confluence page ID")
             data = transport.request_json(
-                acc, cred, "GET", f"{prefix}/content/{item_id}", params={"expand": "body.storage,version,space"}
+                acc, cred, "GET", f"{prefix}/content/{safe_id}", params={"expand": "body.storage,version,space"}
             )
             return [_confluence_item(acc, data)] if isinstance(data, dict) else []
     elif acc.provider == "notion":
@@ -132,7 +141,8 @@ def run_wiki(
         if action == "get":
             if not item_id:
                 raise ValueError("notion get requires --id <page_id>")
-            data = transport.request_json(acc, cred, "GET", f"/v1/pages/{item_id}", extra_headers=headers)
+            safe_id = safe_path_segment(item_id, "Notion page ID")
+            data = transport.request_json(acc, cred, "GET", f"/v1/pages/{safe_id}", extra_headers=headers)
             return [_notion_item(acc, data)] if isinstance(data, dict) else []
     else:
         raise ValueError(f"Unsupported wiki provider: {acc.provider!r}")

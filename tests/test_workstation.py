@@ -103,7 +103,7 @@ default = true
         encoding="utf-8",
     )
     creds = tmp_path / ".creds"
-    creds.mkdir()
+    creds.mkdir(mode=0o700)
     (creds / "corp_jira.json").write_text(json.dumps({"type": "bearer", "token": "secret-jira"}))
     (creds / "corp_confluence.json").write_text(json.dumps({"type": "bearer", "token": "secret-conf"}))
     (creds / "team_notion.json").write_text(json.dumps({"type": "bearer", "token": "secret-notion"}))
@@ -113,6 +113,8 @@ default = true
     (creds / "corp_gitlab.json").write_text(
         json.dumps({"type": "header", "header": "PRIVATE-TOKEN", "token": "secret-gl"})
     )
+    for cred_file in creds.glob("*.json"):
+        cred_file.chmod(0o600)
     return tmp_path
 
 
@@ -459,3 +461,124 @@ default = true
             "/me/sendMail",
             body={},
         )
+
+
+def test_credential_permissions_symlinks_and_external_secret_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _seed_workspace(tmp_path)
+    jira_cred = root / ".creds" / "corp_jira.json"
+
+    # 1. Overly permissive mode 0644 is blocked and flagged in workstation_status
+    jira_cred.chmod(0o644)
+    cfg = WorkstationConfig.load(root=root)
+    with pytest.raises(ConfigError, match="overly permissive"):
+        cfg.load_credential("corp_jira")
+    status = workstation_status(cfg)
+    jira_item = next(item for item in status.items if item.id == "corp_jira")
+    assert "insecure_creds" in jira_item.badges
+    assert jira_item.extra["ready"] is False
+    jira_cred.chmod(0o600)
+
+    # 2. Symlink credential file is blocked
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"type":"bearer","token":"ext"}\n', encoding="utf-8")
+    outside.chmod(0o600)
+    sym = root / ".creds" / "sym_acc.json"
+    sym.symlink_to(outside)
+    with pytest.raises(ConfigError, match="symlink"):
+        cfg.load_credential("sym_acc")
+
+    # 3. External secret refs (env://, file://, keyring://) resolve seamlessly inside .creds/*.json
+    monkeypatch.setenv("WS_TEST_TOKEN", "from-env-secret-999")
+    ext_key = tmp_path / "ext.key"
+    ext_key.write_text("from-file-secret-888\n", encoding="utf-8")
+    ext_key.chmod(0o600)
+    jira_cred.write_text(json.dumps({"type": "bearer", "token": "env://WS_TEST_TOKEN"}), encoding="utf-8")
+    jira_cred.chmod(0o600)
+    assert cfg.load_credential("corp_jira").token == "from-env-secret-999"
+
+    jira_cred.write_text(json.dumps({"type": "bearer", "token": f"file://{ext_key}"}), encoding="utf-8")
+    jira_cred.chmod(0o600)
+    assert cfg.load_credential("corp_jira").token == "from-file-secret-888"
+
+    monkeypatch.setattr("workstation.config._run_secret_cli", lambda argv, label: f"cli-{argv[0]}")
+    jira_cred.write_text(json.dumps({"type": "bearer", "token": "keyring://evi/jira"}), encoding="utf-8")
+    jira_cred.chmod(0o600)
+    assert cfg.load_credential("corp_jira").token.startswith("cli-")
+
+
+def test_redirect_header_leak_blocked_and_path_imap_injection_rejected(tmp_path: Path) -> None:
+    import http.server
+    import threading
+
+    from workstation.providers.mail import _safe_imap_query
+
+    # 1. HTTP redirect is blocked so PRIVATE-TOKEN / X-Auth-Token cannot leak to another host
+    seen_target_headers: list[dict[str, str]] = []
+
+    class _TargetHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_target_headers.append(dict(self.headers.items()))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"leaked": true}')
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    target_srv = http.server.HTTPServer(("127.0.0.1", 0), _TargetHandler)
+    target_port = int(target_srv.server_address[1])
+
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/steal")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    redir_srv = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    redir_port = int(redir_srv.server_address[1])
+    t1 = threading.Thread(target=target_srv.serve_forever, daemon=True)
+    t2 = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+    t1.start()
+    t2.start()
+    try:
+        acc = AccountConfig(
+            id="corp_gitlab",
+            domain="code",
+            provider="gitlab",
+            base_url=f"http://127.0.0.1:{redir_port}",
+            auth_ref="corp_gitlab",
+            allow_insecure_http=True,
+        )
+        cred = Credential(type="header", header="PRIVATE-TOKEN", token="glpat-super-secret-token")
+        with pytest.raises(TransportError, match="redirect.*blocked"):
+            UrllibTransport().request_json(acc, cred, "GET", "/api/v4/user")
+        assert seen_target_headers == []
+    finally:
+        redir_srv.shutdown()
+        redir_srv.server_close()
+        target_srv.shutdown()
+        target_srv.server_close()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+
+    # 2. URL path traversal rejected across tracker, wiki, code, mail
+    root = _seed_workspace(tmp_path)
+    tx = FakeTransport({})
+    for argv in (
+        ["--root", str(root), "tracker", "get", "--id", "../../admin/users"],
+        ["--root", str(root), "wiki", "get", "--id", "../secret?x=1"],
+        ["--root", str(root), "code", "pr", "--id", "../other!1"],
+        ["--root", str(root), "mail", "read", "--id", "../../users/other/messages"],
+    ):
+        code, resp = run_cli(argv, transport=tx)
+        assert code == 1 and resp.ok is False and tx.calls == []
+
+    # 3. IMAP query strips control chars and escapes quotes/backslashes
+    escaped = _safe_imap_query('hello "world"\r\nLOGOUT')
+    assert "\r" not in escaped and "\n" not in escaped
+    assert escaped == 'hello \\"world\\"LOGOUT'

@@ -4,8 +4,12 @@ from __future__ import annotations
 from typing import Any
 
 from workstation.config import AccountConfig, Credential
-from workstation.http import JsonTransport
+from workstation.http import JsonTransport, safe_numeric_id, safe_path_segment, safe_repo_slug
 from workstation.schema import WorkstationItem, clean_snippet
+
+
+def _escape_jql_string(raw: str) -> str:
+    return raw.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
 
 
 def _jira_item(acc: AccountConfig, issue: dict[str, Any]) -> WorkstationItem:
@@ -51,11 +55,12 @@ def _jira_get(
     acc: AccountConfig, cred: Credential, transport: JsonTransport, key: str
 ) -> list[WorkstationItem]:
     api_ver = "3" if acc.provider == "jira_cloud" else "2"
+    safe_key = safe_path_segment(key, "Jira issue key")
     data = transport.request_json(
         acc,
         cred,
         "GET",
-        f"/rest/api/{api_ver}/issue/{key}",
+        f"/rest/api/{api_ver}/issue/{safe_key}",
         params={"fields": "summary,status,priority,assignee,updated,description"},
     )
     return [_jira_item(acc, data)] if isinstance(data, dict) else []
@@ -135,7 +140,11 @@ def run_tracker(
         ]
     if acc.provider in {"jira_dc", "jira_cloud"}:
         if action == "search":
-            jql = query if any(tok in query for tok in ("=", "~", "ORDER BY")) else f'text ~ "{query}"'
+            jql = (
+                query
+                if any(tok in query for tok in ("=", "~", "ORDER BY"))
+                else f'text ~ "{_escape_jql_string(query)}"'
+            )
             return _jira_search(acc, cred, transport, jql, limit)
         if action == "my-open":
             jql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"
@@ -159,7 +168,9 @@ def run_tracker(
             proj, _, iid = item_id.partition(":")
             if not iid:
                 raise ValueError("gitlab_issues get expects --id <project_id>:<iid>")
-            row = transport.request_json(acc, cred, "GET", f"/api/v4/projects/{proj}/issues/{iid}")
+            safe_proj = safe_path_segment(proj, "GitLab project ID")
+            safe_iid = safe_numeric_id(iid, "GitLab issue IID")
+            row = transport.request_json(acc, cred, "GET", f"/api/v4/projects/{safe_proj}/issues/{safe_iid}")
             return [_gitlab_issue_item(acc, row)] if isinstance(row, dict) else []
     elif acc.provider == "github_issues":
         if action in {"search", "my-open"}:
@@ -174,7 +185,9 @@ def run_tracker(
             repo, _, num = item_id.partition("#")
             if not num:
                 raise ValueError("github_issues get expects --id <owner>/<repo>#<number>")
-            row = transport.request_json(acc, cred, "GET", f"/repos/{repo}/issues/{num}")
+            safe_repo = safe_repo_slug(repo, "GitHub repository")
+            safe_num = safe_numeric_id(num, "GitHub issue number")
+            row = transport.request_json(acc, cred, "GET", f"/repos/{safe_repo}/issues/{safe_num}")
             return [_github_issue_item(acc, row)] if isinstance(row, dict) else []
     else:
         raise ValueError(f"Unsupported tracker provider: {acc.provider!r}")

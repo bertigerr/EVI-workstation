@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from workstation.config import AccountConfig, Credential
-from workstation.http import JsonTransport
+from workstation.http import JsonTransport, safe_numeric_id, safe_path_segment, safe_repo_slug
 from workstation.schema import WorkstationItem, clean_snippet
 
 
@@ -91,7 +91,9 @@ def run_code(
             if not item_id or "!" not in item_id:
                 raise ValueError("gitlab pr requires --id <project_id>!<mr_iid>")
             proj, _, iid = item_id.partition("!")
-            row = transport.request_json(acc, cred, "GET", f"/api/v4/projects/{proj}/merge_requests/{iid}")
+            safe_proj = safe_path_segment(proj, "GitLab project ID")
+            safe_iid = safe_numeric_id(iid, "GitLab MR IID")
+            row = transport.request_json(acc, cred, "GET", f"/api/v4/projects/{safe_proj}/merge_requests/{safe_iid}")
             return [_gitlab_mr_item(acc, row)] if isinstance(row, dict) else []
     elif acc.provider == "github":
         if action == "repos":
@@ -129,7 +131,9 @@ def run_code(
             if not item_id or "#" not in item_id:
                 raise ValueError("github pr requires --id <owner>/<repo>#<number>")
             repo, _, num = item_id.partition("#")
-            row = transport.request_json(acc, cred, "GET", f"/repos/{repo}/pulls/{num}")
+            safe_repo = safe_repo_slug(repo, "GitHub repository")
+            safe_num = safe_numeric_id(num, "GitHub PR number")
+            row = transport.request_json(acc, cred, "GET", f"/repos/{safe_repo}/pulls/{safe_num}")
             return [_github_pr_item(acc, row)] if isinstance(row, dict) else []
     else:
         raise ValueError(f"Unsupported code provider: {acc.provider!r}")
