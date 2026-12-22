@@ -1,6 +1,6 @@
 # Copy to workstation.toml (gitignored) and place matching credentials in .creds/<auth_ref>.json (chmod 600).
-# Secret fields in .creds/<auth_ref>.json also support external secret refs instead of plaintext:
-#   "env://VAR" | "file:///path" (0600) | "keyring://service/account" | "pass://entry" | "op://vault/item/field" | "systemd-creds://name"
+# Secret fields in .creds/<auth_ref>.json also support secret refs instead of plaintext:
+#   "env://VAR" | "file:///path" (0600)
 # Multiple accounts per domain are supported simultaneously; use --account <id> or --account all.
 
 [defaults]

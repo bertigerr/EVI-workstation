@@ -4,10 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import stat
-import subprocess
-import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,10 +14,7 @@ from workstation import DOMAINS, MODES
 
 ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
-_SAFE_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
-_SAFE_PASS_RE = re.compile(r"^[A-Za-z0-9._/@-]{1,200}$")
-_OP_URI_RE = re.compile(r"^op://[A-Za-z0-9._ -]{1,128}/[A-Za-z0-9._ -]{1,128}/[A-Za-z0-9._ -]{1,128}$")
-_SECRET_REF_SCHEMES = ("env://", "file://", "keyring://", "pass://", "op://", "systemd-creds://")
+_SECRET_REF_SCHEMES = ("env://", "file://")
 _MAX_CRED_FILE_BYTES = 65_536
 
 
@@ -283,8 +277,8 @@ def _read_private_file_text(path: Path) -> str:
         raise ConfigError(f"Cannot safely open secret file {expanded}: {exc}") from None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-            raise ConfigError(f"Secret file must be a regular single-link file: {expanded}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ConfigError(f"Secret file must be a regular file: {expanded}")
         if os.name == "posix":
             if st.st_uid != os.getuid():
                 raise ConfigError(f"Secret file {expanded} is not owned by the current user")
@@ -303,26 +297,6 @@ def _read_private_file_text(path: Path) -> str:
         os.close(fd)
 
 
-def _run_secret_cli(argv: list[str], label: str) -> str:
-    exe = shutil.which(argv[0])
-    if not exe:
-        raise ConfigError(f"{label} binary {argv[0]!r} is not installed")
-    try:
-        proc = subprocess.run(
-            [exe, *argv[1:]],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        raise ConfigError(f"{label} credential lookup failed") from None
-    if proc.returncode != 0:
-        raise ConfigError(f"{label} credential lookup failed (exit {proc.returncode})")
-    return proc.stdout.strip()
-
-
 def _resolve_field_secret(raw: str) -> str:
     val = raw.strip()
     if not val or not any(val.startswith(s) for s in _SECRET_REF_SCHEMES):
@@ -334,34 +308,4 @@ def _resolve_field_secret(raw: str) -> str:
         return os.environ.get(var, "").strip()
     if val.startswith("file://"):
         return _read_private_file_text(Path(val.removeprefix("file://")))
-    if val.startswith("keyring://"):
-        svc, sep, acc = val.removeprefix("keyring://").partition("/")
-        if not sep or not _SAFE_SEG_RE.fullmatch(svc) or not _SAFE_SEG_RE.fullmatch(acc):
-            raise ConfigError("keyring:// must use keyring://<service>/<account>")
-        if sys.platform == "darwin":
-            return _run_secret_cli(["security", "find-generic-password", "-s", svc, "-a", acc, "-w"], "Keychain")
-        return _run_secret_cli(["secret-tool", "lookup", "service", svc, "account", acc], "Secret Service")
-    if val.startswith("pass://"):
-        entry = val.removeprefix("pass://").strip().lstrip("/")
-        if not entry or entry.startswith("-") or ".." in Path(entry).parts or not _SAFE_PASS_RE.fullmatch(entry):
-            raise ConfigError("Invalid pass:// secret reference")
-        out = _run_secret_cli(["pass", "show", "--", entry], "pass")
-        return out.splitlines()[0].strip() if out else ""
-    if val.startswith("op://"):
-        if not _OP_URI_RE.fullmatch(val):
-            raise ConfigError("Invalid op:// secret reference")
-        return _run_secret_cli(["op", "read", "--no-newline", val], "1Password CLI")
-    if val.startswith("systemd-creds://"):
-        target = val.removeprefix("systemd-creds://").strip()
-        if not target or ".." in Path(target).parts:
-            raise ConfigError("Invalid systemd-creds:// reference")
-        cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
-        if cred_dir and "/" not in target and _SAFE_SEG_RE.fullmatch(target):
-            return _read_private_file_text(Path(cred_dir) / target)
-        if target.startswith("/"):
-            p = Path(target)
-            if p.is_symlink() or not p.is_file():
-                raise ConfigError(f"Invalid systemd-creds path: {p}")
-            return _run_secret_cli(["systemd-creds", "decrypt", "--", str(p), "-"], "systemd-creds")
-        raise ConfigError("systemd-creds:// requires CREDENTIALS_DIRECTORY or absolute .cred path")
     return val

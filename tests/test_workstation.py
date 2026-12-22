@@ -489,7 +489,7 @@ def test_credential_permissions_symlinks_and_external_secret_refs(
     with pytest.raises(ConfigError, match="symlink"):
         cfg.load_credential("sym_acc")
 
-    # 3. External secret refs (env://, file://, keyring://) resolve seamlessly inside .creds/*.json
+    # 3. Secret refs (env://, file://) resolve cleanly inside .creds/*.json
     monkeypatch.setenv("WS_TEST_TOKEN", "from-env-secret-999")
     ext_key = tmp_path / "ext.key"
     ext_key.write_text("from-file-secret-888\n", encoding="utf-8")
@@ -501,11 +501,6 @@ def test_credential_permissions_symlinks_and_external_secret_refs(
     jira_cred.write_text(json.dumps({"type": "bearer", "token": f"file://{ext_key}"}), encoding="utf-8")
     jira_cred.chmod(0o600)
     assert cfg.load_credential("corp_jira").token == "from-file-secret-888"
-
-    monkeypatch.setattr("workstation.config._run_secret_cli", lambda argv, label: f"cli-{argv[0]}")
-    jira_cred.write_text(json.dumps({"type": "bearer", "token": "keyring://evi/jira"}), encoding="utf-8")
-    jira_cred.chmod(0o600)
-    assert cfg.load_credential("corp_jira").token.startswith("cli-")
 
 
 def test_redirect_header_leak_blocked_and_path_imap_injection_rejected(tmp_path: Path) -> None:
