@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import imaplib
 import json
 import subprocess
 import sys
@@ -140,6 +141,51 @@ def test_credential_repr_and_security_guards(tmp_path: Path) -> None:
     cfg = WorkstationConfig.load(root=tmp_path)
     with pytest.raises(ConfigError):
         cfg.cred_path("../escape")
+
+
+def test_imap_failure_keeps_empty_success_and_structured_ping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _seed_workspace(tmp_path)
+    with (root / "workstation.toml").open("a") as f:
+        f.write('[accounts.inbox]\ndomain="mail"\nprovider="imap"\nbase_url="imaps://mail.example.org"\n')
+    cred = root / ".creds/inbox.json"
+    cred.write_text(json.dumps({"type": "basic", "username": "demo", "password": "test-only"}))
+    cred.chmod(0o600)
+    calls = []
+
+    def offline(*args: object, **kwargs: object) -> None:
+        calls.append(True)
+        raise imaplib.IMAP4.error("private server detail")
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", offline)
+    prefix = ["--root", str(root)]
+    code, invalid = run_cli([*prefix, "mail", "typo", "--account", "inbox"])
+    assert code == 1 and not invalid.ok and not calls
+    tx = FakeTransport({("corp_outlook", "GET", "/me/messages"): {"value": []}})
+    code, result = run_cli([*prefix, "mail", "unread", "--account", "all"], transport=tx)
+    assert code == 0 and result.ok and not result.items
+    assert result.meta["partial"] and result.meta["accounts_succeeded"] == ["corp_outlook"]
+    assert result.meta["accounts_failed"] == ["inbox"]
+    code, ping = run_cli([*prefix, "workstation", "ping", "--account", "inbox"])
+    assert code == 1 and ping.items[0].extra["status"] == "imap_error"
+    assert "private server detail" not in ping.to_json() + result.to_json()
+
+
+def test_json_budget_includes_utf8_and_large_errors() -> None:
+    from workstation.schema import WorkstationItem, WorkstationResponse
+
+    item = WorkstationItem("1", "mail", "inbox", "imap", "€" * 6000)
+    success = WorkstationResponse(True, "mail", "unread", "inbox", (item,))
+    failure = WorkstationResponse(False, "mail", "unread", "inbox", error="x" * 17000)
+    partial = WorkstationResponse(True, "mail", "unread", "all", meta={"partial": True, "detail": "x" * 17000})
+    for response in (success, failure, partial):
+        encoded = response.to_json().encode("utf-8")
+        assert len(encoded) <= 15500
+        payload = json.loads(encoded)
+        assert payload["ok"] == response.ok and payload["truncated"]
+        assert payload["count"] == len(payload["items"]) == 0
+    assert json.loads(partial.to_json())["meta"]["partial"]
 
 
 def test_multi_account_wiki_fanout_and_partial_error(tmp_path: Path) -> None:

@@ -83,6 +83,8 @@ def _gmail_item(acc: AccountConfig, msg: dict[str, Any]) -> WorkstationItem:
 def _run_imap(
     acc: AccountConfig, cred: Credential, action: str, query: str, item_id: str, limit: int
 ) -> list[WorkstationItem]:
+    if action not in {"read", "unread", "search"}:
+        raise ValueError(f"Unsupported IMAP mail action: {action!r}")
     parsed = urllib.parse.urlsplit(acc.base_url)
     if parsed.scheme != "imaps" or not parsed.hostname:
         raise TransportError(f"IMAP account {acc.id!r} requires imaps://<host>[:port] base_url")
@@ -91,7 +93,9 @@ def _run_imap(
     items: list[WorkstationItem] = []
     with imaplib.IMAP4_SSL(parsed.hostname, port, ssl_context=ctx, timeout=acc.timeout_sec) as conn:
         conn.login(cred.username, cred.password)
-        conn.select("INBOX", readonly=True)
+        status, _ = conn.select("INBOX", readonly=True)
+        if status != "OK":
+            raise TransportError("Could not open IMAP inbox")
         if action == "read":
             if not item_id:
                 raise ValueError("mail read requires --id <uid>")

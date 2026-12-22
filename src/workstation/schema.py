@@ -82,10 +82,10 @@ class WorkstationResponse:
     def to_json(self, *, max_bytes: int = 15_500) -> str:
         payload = self.to_dict()
         pretty = json.dumps(payload, ensure_ascii=False, indent=2)
-        if len(pretty) <= max_bytes:
+        if len(pretty.encode("utf-8")) <= max_bytes:
             return pretty
         compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        if len(compact) <= max_bytes:
+        if len(compact.encode("utf-8")) <= max_bytes:
             return compact
         items = list(payload["items"])
         while items:
@@ -94,6 +94,18 @@ class WorkstationResponse:
             payload["count"] = len(items)
             payload["truncated"] = True
             compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-            if len(compact) <= max_bytes:
+            if len(compact.encode("utf-8")) <= max_bytes:
                 return compact
+        # Account errors and metadata alone can exceed the broker budget.
+        payload["truncated"] = True
+        payload.pop("meta", None)
+        if self.meta.get("partial"):
+            payload["meta"] = {"partial": True}
+        if self.error is not None:
+            payload["error"] = "Error details exceeded the output limit."
+        for field_name in ("domain", "action", "account"):
+            payload[field_name] = payload[field_name][:64]
+        compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if len(compact.encode("utf-8")) > max_bytes:
+            raise ValueError("Output budget too small for a workstation response")
         return compact

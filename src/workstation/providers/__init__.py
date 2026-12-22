@@ -100,6 +100,8 @@ def execute_domain(
             )
             all_items.extend(items)
             succeeded.append(acc.id)
+        except imaplib.IMAP4.error:
+            errors[acc.id] = "IMAP request failed"
         except (ConfigError, TransportError, ValueError, PermissionError, OSError) as exc:
             errors[acc.id] = str(exc)
 
@@ -111,7 +113,7 @@ def execute_domain(
     if errors:
         meta["account_errors"] = errors
         meta["accounts_failed"] = sorted(errors)
-    if errors and not all_items:
+    if errors and not succeeded:
         joined = "; ".join(f"{k}: {v}" for k, v in errors.items())
         return WorkstationResponse(ok=False, domain=domain, action=action, account=label, meta=meta, error=joined)
     if errors:
@@ -277,10 +279,12 @@ def workstation_ping(
                     extra={"ok": True, "latency_ms": latency_ms, "identity": identity, "status": "ok"},
                 )
             )
-        except (ConfigError, TransportError, ValueError, OSError) as exc:
+        except (ConfigError, TransportError, ValueError, OSError, imaplib.IMAP4.error) as exc:
             latency_ms = int((time.monotonic() - started) * 1000)
             failed += 1
-            err_kind = _classify_ping_error(exc)
+            is_imap_error = isinstance(exc, imaplib.IMAP4.error)
+            err_kind = "imap_error" if is_imap_error else _classify_ping_error(exc)
+            detail = "IMAP request failed" if is_imap_error else str(exc)
             items.append(
                 WorkstationItem(
                     id=acc.id,
@@ -290,9 +294,9 @@ def workstation_ping(
                     title=acc.display_name,
                     subtitle=f"{err_kind} ({latency_ms}ms)",
                     url=acc.base_url if acc.base_url.startswith("https://") else "",
-                    snippet=str(exc),
+                    snippet=detail,
                     badges=(acc.provider, err_kind),
-                    extra={"ok": False, "latency_ms": latency_ms, "status": err_kind, "error": str(exc)},
+                    extra={"ok": False, "latency_ms": latency_ms, "status": err_kind, "error": detail},
                 )
             )
 

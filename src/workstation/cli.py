@@ -40,7 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--subject", default="", help="Email subject for mail draft")
         p.add_argument("--title", default="", help="Page title for wiki draft")
         p.add_argument("--body", default="", help="Text body for draft actions (never auto-sent)")
-        p.add_argument("--limit", type=int, default=20, help="Maximum items per account (default: 20)")
+        p.add_argument("--limit", type=int, default=20, help="Maximum combined results (default: 20)")
 
     return parser
 
