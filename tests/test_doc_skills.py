@@ -229,3 +229,34 @@ def test_doc_reader_sparse_xlsx_workbook_order_bounds_and_path_confinement(tmp_p
         check=False,
     )
     assert p_pages.returncode == 1 and "pdftotext" in p_pages.stderr.lower()
+
+
+def test_doc_reader_reports_row_truncation_and_rejects_symlinks(tmp_path: Path) -> None:
+    script = ROOT / "skills" / "doc-reader" / "scripts" / "run.py"
+
+    # F-23: row cutoff must set truncated=True even when total chars stay below --max-chars
+    csv_file = tmp_path / "rows.csv"
+    csv_file.write_text("col\n" + "\n".join(f"r{i}" for i in range(12)), encoding="utf-8")
+    p_rows = subprocess.run(
+        [sys.executable, "-I", str(script), str(csv_file), "--max-rows", "5", "--max-chars", "12000"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert p_rows.returncode == 0
+    assert "truncated=True" in p_rows.stdout
+
+    # C-12: symlinks must be rejected before .resolve()
+    real_file = tmp_path / "real.txt"
+    real_file.write_text("real data", encoding="utf-8")
+    link = tmp_path / "link.txt"
+    link.symlink_to(real_file)
+    p_link = subprocess.run(
+        [sys.executable, "-I", str(script), str(link)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert p_link.returncode == 1 and "symlink" in p_link.stderr.lower()

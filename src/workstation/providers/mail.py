@@ -119,10 +119,15 @@ def _run_imap(
                 return []
             ids = [u.decode("ascii") for u in data[0].split()[-limit:][::-1]]
         for uid in ids:
-            status, fetched = conn.uid("fetch", uid, "(RFC822.HEADER)" if action != "read" else "(RFC822)")
-            if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
+            fetch_spec = "(RFC822.HEADER)" if action != "read" else "(BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.65536>)"
+            status, fetched = conn.uid("fetch", uid, fetch_spec)
+            if status != "OK" or not fetched:
                 continue
-            msg = email.message_from_bytes(fetched[0][1])
+            parts = [item[1] for item in fetched if isinstance(item, tuple) and isinstance(item[1], bytes)]
+            if not parts:
+                continue
+            raw_bytes = parts[0] if len(parts) == 1 else (parts[0] + b"\r\n" + parts[1])
+            msg = email.message_from_bytes(raw_bytes)
             body_preview = ""
             if action == "read":
                 if msg.is_multipart():
@@ -136,6 +141,8 @@ def _run_imap(
                     payload = msg.get_payload(decode=True)
                     if isinstance(payload, bytes):
                         body_preview = payload.decode("utf-8", errors="replace")
+                if not body_preview and len(parts) > 1:
+                    body_preview = parts[1].decode("utf-8", errors="replace")
             items.append(
                 WorkstationItem(
                     id=uid,

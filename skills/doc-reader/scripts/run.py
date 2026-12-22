@@ -112,7 +112,11 @@ def _read_docx(path: Path) -> str:
     return "\n".join(lines)
 
 
-def _read_xlsx(path: Path, *, sheet_index: int, max_rows: int) -> str:
+_MAX_CELL_CHARS = 2_000
+_MAX_TABLE_CHARS = 200_000
+
+
+def _read_xlsx(path: Path, *, sheet_index: int, max_rows: int) -> tuple[str, bool]:
     with zipfile.ZipFile(path, "r") as zf:
         names = set(zf.namelist())
         shared: list[str] = []
@@ -120,7 +124,8 @@ def _read_xlsx(path: Path, *, sheet_index: int, max_rows: int) -> str:
             ss_root = _safe_xml(_read_zip_member(zf, "xl/sharedStrings.xml"))
             for si in ss_root.iter():
                 if si.tag.endswith("}si") or si.tag == "si":
-                    shared.append("".join(el.text or "" for el in si.iter() if el.tag.endswith("}t") or el.tag == "t"))
+                    val_s = "".join(el.text or "" for el in si.iter() if el.tag.endswith("}t") or el.tag == "t")
+                    shared.append(val_s[: _MAX_CELL_CHARS + 1])
         sheets = _xlsx_sheet_paths(zf)
         if not sheets:
             raise ValueError("Invalid XLSX: no worksheets found")
@@ -129,6 +134,8 @@ def _read_xlsx(path: Path, *, sheet_index: int, max_rows: int) -> str:
         chosen = sheets[sheet_index - 1]
         s_root = _safe_xml(_read_zip_member(zf, chosen))
     rows_out: list[list[str]] = []
+    source_truncated = False
+    total_chars = 0
     for row in s_root.iter():
         if not (row.tag.endswith("}row") or row.tag == "row"):
             continue
@@ -140,6 +147,7 @@ def _read_xlsx(path: Path, *, sheet_index: int, max_rows: int) -> str:
             ref_idx = _col_index_from_ref(cell.attrib.get("r", ""))
             col_idx = ref_idx if ref_idx is not None else next_col
             if col_idx > 256:
+                source_truncated = True
                 continue
             next_col = col_idx + 1
             ctype = cell.attrib.get("t", "")
@@ -155,13 +163,20 @@ def _read_xlsx(path: Path, *, sheet_index: int, max_rows: int) -> str:
                         if ctype == "s" and raw_v.isdigit() and int(raw_v) < len(shared)
                         else raw_v
                     )
-            row_cells[col_idx] = " ".join(val.split())
+            cleaned = " ".join(val.split())
+            if len(cleaned) > _MAX_CELL_CHARS:
+                cleaned = cleaned[:_MAX_CELL_CHARS] + "…"
+                source_truncated = True
+            row_cells[col_idx] = cleaned
         if any(row_cells.values()):
-            max_col = max(row_cells)
-            rows_out.append([row_cells.get(i, "") for i in range(max_col + 1)])
-            if len(rows_out) >= max_rows:
+            if len(rows_out) >= max_rows or total_chars >= _MAX_TABLE_CHARS:
+                source_truncated = True
                 break
-    return _format_table(rows_out, header_note=f"sheet={chosen} rows={len(rows_out)}")
+            max_col = max(row_cells)
+            row_list = [row_cells.get(i, "") for i in range(max_col + 1)]
+            total_chars += sum(len(c) + 3 for c in row_list)
+            rows_out.append(row_list)
+    return _format_table(rows_out, header_note=f"sheet={chosen} rows={len(rows_out)}"), source_truncated
 
 
 def _format_table(rows: list[list[str]], *, header_note: str = "") -> str:
@@ -177,15 +192,17 @@ def _format_table(rows: list[list[str]], *, header_note: str = "") -> str:
     return "\n".join(lines)
 
 
-def _read_delimited(path: Path, *, delimiter: str, max_rows: int) -> str:
+def _read_delimited(path: Path, *, delimiter: str, max_rows: int) -> tuple[str, bool]:
     raw = path.read_text(encoding="utf-8", errors="replace")
     reader = csv.reader(io.StringIO(raw), delimiter=delimiter)
     rows: list[list[str]] = []
+    source_truncated = False
     for row in reader:
-        rows.append([" ".join(cell.split()) for cell in row])
         if len(rows) >= max_rows:
+            source_truncated = True
             break
-    return _format_table(rows, header_note=f"rows={len(rows)}")
+        rows.append([" ".join(cell.split()) for cell in row])
+    return _format_table(rows, header_note=f"rows={len(rows)}"), source_truncated
 
 
 def _resolve_input_path(raw: str) -> Path:
@@ -199,23 +216,35 @@ def _resolve_input_path(raw: str) -> Path:
         if inbox_root is None:
             raise FileNotFoundError(f"EVI_INBOX is not mounted for {raw}")
         rel = raw.removeprefix("@inbox/")
-        cand = (inbox_root / rel).resolve()
+        raw_cand = inbox_root / rel
+        if raw_cand.is_symlink():
+            raise ValueError(f"Refusing symlink input: {raw}")
+        cand = raw_cand.resolve()
         if not cand.is_relative_to(inbox_root) or cand == inbox_root:
             raise ValueError(f"Invalid inbox path: {raw}")
         return cand
     raw_p = Path(raw)
     if not raw_p.is_absolute():
-        cand = (work_root / raw_p).resolve()
+        lex = work_root / raw_p
+        if lex.is_symlink():
+            raise ValueError(f"Refusing symlink input: {raw}")
+        cand = lex.resolve()
         if (not in_evi_env or cand.is_relative_to(work_root)) and cand.is_file():
             return cand
         if inbox_root is not None:
-            in_cand = (inbox_root / raw_p).resolve()
+            in_lex = inbox_root / raw_p
+            if in_lex.is_symlink():
+                raise ValueError(f"Refusing symlink input: {raw}")
+            in_cand = in_lex.resolve()
             if in_cand.is_relative_to(inbox_root) and in_cand.is_file():
                 return in_cand
         if in_evi_env and not cand.is_relative_to(work_root):
             raise ValueError(f"Path escapes workbench directory: {raw}")
         return cand
-    direct = raw_p.expanduser().resolve()
+    lex_direct = raw_p.expanduser()
+    if lex_direct.is_symlink():
+        raise ValueError(f"Refusing symlink input: {raw}")
+    direct = lex_direct.resolve()
     if in_evi_env:
         allowed = direct.is_relative_to(work_root) or (
             inbox_root is not None and direct.is_relative_to(inbox_root)
@@ -265,15 +294,16 @@ def main(argv: list[str] | None = None) -> int:
     ext = target.suffix.lower()
     max_rows = max(1, min(int(args.max_rows), 500))
     max_chars = max(256, min(int(args.max_chars), 15_000))
+    source_truncated = False
     try:
         if ext == ".docx":
             text = _read_docx(target)
         elif ext == ".xlsx":
-            text = _read_xlsx(target, sheet_index=args.sheet, max_rows=max_rows)
+            text, source_truncated = _read_xlsx(target, sheet_index=args.sheet, max_rows=max_rows)
         elif ext == ".csv":
-            text = _read_delimited(target, delimiter=",", max_rows=max_rows)
+            text, source_truncated = _read_delimited(target, delimiter=",", max_rows=max_rows)
         elif ext == ".tsv":
-            text = _read_delimited(target, delimiter="\t", max_rows=max_rows)
+            text, source_truncated = _read_delimited(target, delimiter="\t", max_rows=max_rows)
         elif ext == ".json":
             obj = json.loads(target.read_text(encoding="utf-8", errors="replace"))
             text = json.dumps(obj, ensure_ascii=False, indent=2)
@@ -283,7 +313,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: failed reading {target.name}: {exc}", file=sys.stderr)
         return 1
 
-    truncated = len(text) > max_chars
+    truncated = source_truncated or (len(text) > max_chars)
     body = text[:max_chars]
     header = f"[doc-reader file={target.name} ext={ext or 'txt'} chars={len(body)}/{len(text)} truncated={truncated}]"
     if args.out.strip():

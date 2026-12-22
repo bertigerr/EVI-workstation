@@ -120,23 +120,35 @@ def _resolve_input_path(raw: str) -> Path:
         if inbox_root is None:
             raise FileNotFoundError(f"EVI_INBOX is not mounted for {raw}")
         rel = raw.removeprefix("@inbox/")
-        cand = (inbox_root / rel).resolve()
+        raw_cand = inbox_root / rel
+        if raw_cand.is_symlink():
+            raise ValueError(f"Refusing symlink input: {raw}")
+        cand = raw_cand.resolve()
         if not cand.is_relative_to(inbox_root) or cand == inbox_root:
             raise ValueError(f"Invalid inbox path: {raw}")
         return cand
     raw_p = Path(raw)
     if not raw_p.is_absolute():
-        cand = (work_root / raw_p).resolve()
+        lex = work_root / raw_p
+        if lex.is_symlink():
+            raise ValueError(f"Refusing symlink input: {raw}")
+        cand = lex.resolve()
         if (not in_evi_env or cand.is_relative_to(work_root)) and cand.is_file():
             return cand
         if inbox_root is not None:
-            in_cand = (inbox_root / raw_p).resolve()
+            in_lex = inbox_root / raw_p
+            if in_lex.is_symlink():
+                raise ValueError(f"Refusing symlink input: {raw}")
+            in_cand = in_lex.resolve()
             if in_cand.is_relative_to(inbox_root) and in_cand.is_file():
                 return in_cand
         if in_evi_env and not cand.is_relative_to(work_root):
             raise ValueError(f"Path escapes workbench directory: {raw}")
         return cand
-    direct = raw_p.expanduser().resolve()
+    lex_direct = raw_p.expanduser()
+    if lex_direct.is_symlink():
+        raise ValueError(f"Refusing symlink input: {raw}")
+    direct = lex_direct.resolve()
     if in_evi_env:
         allowed = direct.is_relative_to(work_root) or (
             inbox_root is not None and direct.is_relative_to(inbox_root)
