@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from workstation.config import AccountConfig, Credential
-from workstation.http import JsonTransport
+from workstation.http import JsonTransport, TransportError
 from workstation.schema import WorkstationItem, clean_snippet
 
 
@@ -112,6 +112,8 @@ def run_chat(
     elif acc.provider == "slack":
         if action == "channels":
             data = transport.request_json(acc, cred, "GET", "/conversations.list", params={"limit": str(limit)})
+            if data.get("ok") is False:
+                raise TransportError(f"Slack API error: {data.get('error', 'unknown')}")
             return [
                 WorkstationItem(
                     id=str(c.get("id", "")),
@@ -130,6 +132,8 @@ def run_chat(
             data = transport.request_json(
                 acc, cred, "GET", "/conversations.history", params={"channel": channel, "limit": str(limit)}
             )
+            if data.get("ok") is False:
+                raise TransportError(f"Slack API error: {data.get('error', 'unknown')}")
             return [_slack_message(acc, m, channel) for m in (data.get("messages") or []) if isinstance(m, dict)]
         if action == "search":
             if not query:
@@ -137,6 +141,8 @@ def run_chat(
             data = transport.request_json(
                 acc, cred, "GET", "/search.messages", params={"query": query, "count": str(limit)}
             )
+            if data.get("ok") is False:
+                raise TransportError(f"Slack API error: {data.get('error', 'unknown')}")
             matches = (data.get("messages") or {}).get("matches") or []
             return [_slack_message(acc, m) for m in matches if isinstance(m, dict)]
     elif acc.provider == "telegram":

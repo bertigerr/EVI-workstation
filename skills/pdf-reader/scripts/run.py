@@ -68,11 +68,18 @@ def _unescape_pdf_string(raw: bytes) -> str:
 
 def _extract_stdlib(data: bytes) -> str:
     chunks: list[str] = []
+    total_decompressed = 0
     for match in _STREAM_RE.finditer(data):
         stream = match.group(1)
         payload = stream
         with contextlib.suppress(zlib.error):
-            payload = zlib.decompress(stream)
+            remaining = max(1, _MAX_PDF_BYTES - total_decompressed)
+            decomp = zlib.decompressobj()
+            out = decomp.decompress(stream, remaining + 1)
+            if len(out) > remaining or decomp.unconsumed_tail:
+                raise ValueError("PDF stream exceeds safe decompression limit")
+            total_decompressed += len(out)
+            payload = out
         if b"Tj" not in payload and b"TJ" not in payload:
             continue
         lines: list[str] = []
@@ -104,23 +111,38 @@ def _extract_pdftotext(path: Path, start: int | None, end: int | None) -> str | 
 
 def _resolve_input_path(raw: str) -> Path:
     inbox_env = os.environ.get("EVI_INBOX", "").strip()
+    work_env = os.environ.get("EVI_WORK", "").strip()
+    outbox_env = os.environ.get("EVI_OUTBOX", "").strip()
+    in_evi_env = bool(work_env or inbox_env or outbox_env)
+    work_root = Path(work_env).resolve() if work_env else Path.cwd().resolve()
+    inbox_root = Path(inbox_env).resolve() if inbox_env else None
     if raw.startswith("@inbox/"):
-        if not inbox_env:
+        if inbox_root is None:
             raise FileNotFoundError(f"EVI_INBOX is not mounted for {raw}")
-        inbox_root = Path(inbox_env).resolve()
         rel = raw.removeprefix("@inbox/")
         cand = (inbox_root / rel).resolve()
         if not cand.is_relative_to(inbox_root) or cand == inbox_root:
             raise ValueError(f"Invalid inbox path: {raw}")
         return cand
-    direct = Path(raw).expanduser().resolve()
-    if direct.is_file():
-        return direct
-    if inbox_env and not Path(raw).is_absolute():
-        inbox_root = Path(inbox_env).resolve()
-        cand = (inbox_root / raw).resolve()
-        if cand.is_relative_to(inbox_root) and cand.is_file():
+    raw_p = Path(raw)
+    if not raw_p.is_absolute():
+        cand = (work_root / raw_p).resolve()
+        if (not in_evi_env or cand.is_relative_to(work_root)) and cand.is_file():
             return cand
+        if inbox_root is not None:
+            in_cand = (inbox_root / raw_p).resolve()
+            if in_cand.is_relative_to(inbox_root) and in_cand.is_file():
+                return in_cand
+        if in_evi_env and not cand.is_relative_to(work_root):
+            raise ValueError(f"Path escapes workbench directory: {raw}")
+        return cand
+    direct = raw_p.expanduser().resolve()
+    if in_evi_env:
+        allowed = direct.is_relative_to(work_root) or (
+            inbox_root is not None and direct.is_relative_to(inbox_root)
+        )
+        if not allowed:
+            raise ValueError(f"Absolute path outside workbench and EVI_INBOX is not allowed: {raw}")
     return direct
 
 
@@ -169,7 +191,18 @@ def main(argv: list[str] | None = None) -> int:
     text = _extract_pdftotext(target, start, end)
     engine = "pdftotext"
     if text is None:
-        text = _extract_stdlib(raw)
+        if start is not None or end is not None:
+            print(
+                "Error: --pages requires 'pdftotext' (poppler-utils); "
+                "omit --pages to extract full document via stdlib fallback.",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            text = _extract_stdlib(raw)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         engine = "stdlib-fallback"
     if not text:
         print(f"[pdf-reader engine={engine}] No extractable text layer found (possibly scanned image PDF).")

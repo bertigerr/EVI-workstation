@@ -20,6 +20,17 @@ class _NoDTDBuilder(ElementTree.TreeBuilder):
         raise ValueError("Unexpected DTD in XML archive")
 
 
+def _read_zip_member(zf: zipfile.ZipFile, name: str) -> bytes:
+    info = zf.getinfo(name)
+    if info.file_size > _MAX_XML_BYTES:
+        raise ValueError(f"XML member {name!r} exceeds 10 MB safety limit")
+    with zf.open(info, "r") as fh:
+        raw = fh.read(_MAX_XML_BYTES + 1)
+    if len(raw) > _MAX_XML_BYTES:
+        raise ValueError(f"XML member {name!r} exceeds 10 MB safety limit")
+    return raw
+
+
 def _safe_xml(raw: bytes) -> ElementTree.Element:
     if len(raw) > _MAX_XML_BYTES:
         raise ValueError("XML member exceeds 10 MB safety limit")
@@ -28,11 +39,57 @@ def _safe_xml(raw: bytes) -> ElementTree.Element:
     return parser.close()
 
 
+def _col_index_from_ref(cell_ref: str) -> int | None:
+    letters = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
+    if not letters:
+        return None
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
+
+
+def _xlsx_sheet_paths(zf: zipfile.ZipFile) -> list[str]:
+    names = set(zf.namelist())
+    if "xl/workbook.xml" in names and "xl/_rels/workbook.xml.rels" in names:
+        try:
+            rels_root = _safe_xml(_read_zip_member(zf, "xl/_rels/workbook.xml.rels"))
+            rel_map: dict[str, str] = {}
+            for rel in rels_root.iter():
+                if rel.tag.endswith("}Relationship") or rel.tag == "Relationship":
+                    rid = rel.attrib.get("Id", "")
+                    target = rel.attrib.get("Target", "").lstrip("/")
+                    if rid and target:
+                        norm = target if target.startswith("xl/") else f"xl/{target}"
+                        rel_map[rid] = norm
+            wb_root = _safe_xml(_read_zip_member(zf, "xl/workbook.xml"))
+            ordered: list[str] = []
+            for sheet in wb_root.iter():
+                if sheet.tag.endswith("}sheet") or sheet.tag == "sheet":
+                    rid = next((v for k, v in sheet.attrib.items() if k.endswith("}id") or k == "r:id"), "")
+                    target = rel_map.get(rid, "")
+                    if target in names:
+                        ordered.append(target)
+            if ordered:
+                return ordered
+        except (ValueError, KeyError, ElementTree.ParseError):
+            pass
+
+    def _sheet_sort_key(path: str) -> tuple[int, str]:
+        stem = Path(path).stem.removeprefix("sheet")
+        return (int(stem), path) if stem.isdigit() else (10**9, path)
+
+    return sorted(
+        (n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")),
+        key=_sheet_sort_key,
+    )
+
+
 def _read_docx(path: Path) -> str:
     with zipfile.ZipFile(path, "r") as zf:
         if "word/document.xml" not in zf.namelist():
             raise ValueError("Invalid DOCX: missing word/document.xml")
-        root = _safe_xml(zf.read("word/document.xml"))
+        root = _safe_xml(_read_zip_member(zf, "word/document.xml"))
     ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     lines: list[str] = []
     body = root.find(f"{ns}body")
@@ -57,26 +114,34 @@ def _read_docx(path: Path) -> str:
 
 def _read_xlsx(path: Path, *, sheet_index: int, max_rows: int) -> str:
     with zipfile.ZipFile(path, "r") as zf:
-        names = zf.namelist()
+        names = set(zf.namelist())
         shared: list[str] = []
         if "xl/sharedStrings.xml" in names:
-            ss_root = _safe_xml(zf.read("xl/sharedStrings.xml"))
+            ss_root = _safe_xml(_read_zip_member(zf, "xl/sharedStrings.xml"))
             for si in ss_root.iter():
                 if si.tag.endswith("}si") or si.tag == "si":
                     shared.append("".join(el.text or "" for el in si.iter() if el.tag.endswith("}t") or el.tag == "t"))
-        sheets = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+        sheets = _xlsx_sheet_paths(zf)
         if not sheets:
             raise ValueError("Invalid XLSX: no worksheets found")
-        chosen = sheets[max(0, min(sheet_index - 1, len(sheets) - 1))]
-        s_root = _safe_xml(zf.read(chosen))
+        if sheet_index < 1 or sheet_index > len(sheets):
+            raise ValueError(f"XLSX sheet index {sheet_index} out of range (1..{len(sheets)})")
+        chosen = sheets[sheet_index - 1]
+        s_root = _safe_xml(_read_zip_member(zf, chosen))
     rows_out: list[list[str]] = []
     for row in s_root.iter():
         if not (row.tag.endswith("}row") or row.tag == "row"):
             continue
-        vals: list[str] = []
+        row_cells: dict[int, str] = {}
+        next_col = 0
         for cell in row:
             if not (cell.tag.endswith("}c") or cell.tag == "c"):
                 continue
+            ref_idx = _col_index_from_ref(cell.attrib.get("r", ""))
+            col_idx = ref_idx if ref_idx is not None else next_col
+            if col_idx > 256:
+                continue
+            next_col = col_idx + 1
             ctype = cell.attrib.get("t", "")
             val = ""
             if ctype == "inlineStr":
@@ -90,9 +155,10 @@ def _read_xlsx(path: Path, *, sheet_index: int, max_rows: int) -> str:
                         if ctype == "s" and raw_v.isdigit() and int(raw_v) < len(shared)
                         else raw_v
                     )
-            vals.append(" ".join(val.split()))
-        if any(vals):
-            rows_out.append(vals)
+            row_cells[col_idx] = " ".join(val.split())
+        if any(row_cells.values()):
+            max_col = max(row_cells)
+            rows_out.append([row_cells.get(i, "") for i in range(max_col + 1)])
             if len(rows_out) >= max_rows:
                 break
     return _format_table(rows_out, header_note=f"sheet={chosen} rows={len(rows_out)}")
@@ -124,23 +190,38 @@ def _read_delimited(path: Path, *, delimiter: str, max_rows: int) -> str:
 
 def _resolve_input_path(raw: str) -> Path:
     inbox_env = os.environ.get("EVI_INBOX", "").strip()
+    work_env = os.environ.get("EVI_WORK", "").strip()
+    outbox_env = os.environ.get("EVI_OUTBOX", "").strip()
+    in_evi_env = bool(work_env or inbox_env or outbox_env)
+    work_root = Path(work_env).resolve() if work_env else Path.cwd().resolve()
+    inbox_root = Path(inbox_env).resolve() if inbox_env else None
     if raw.startswith("@inbox/"):
-        if not inbox_env:
+        if inbox_root is None:
             raise FileNotFoundError(f"EVI_INBOX is not mounted for {raw}")
-        inbox_root = Path(inbox_env).resolve()
         rel = raw.removeprefix("@inbox/")
         cand = (inbox_root / rel).resolve()
         if not cand.is_relative_to(inbox_root) or cand == inbox_root:
             raise ValueError(f"Invalid inbox path: {raw}")
         return cand
-    direct = Path(raw).expanduser().resolve()
-    if direct.is_file():
-        return direct
-    if inbox_env and not Path(raw).is_absolute():
-        inbox_root = Path(inbox_env).resolve()
-        cand = (inbox_root / raw).resolve()
-        if cand.is_relative_to(inbox_root) and cand.is_file():
+    raw_p = Path(raw)
+    if not raw_p.is_absolute():
+        cand = (work_root / raw_p).resolve()
+        if (not in_evi_env or cand.is_relative_to(work_root)) and cand.is_file():
             return cand
+        if inbox_root is not None:
+            in_cand = (inbox_root / raw_p).resolve()
+            if in_cand.is_relative_to(inbox_root) and in_cand.is_file():
+                return in_cand
+        if in_evi_env and not cand.is_relative_to(work_root):
+            raise ValueError(f"Path escapes workbench directory: {raw}")
+        return cand
+    direct = raw_p.expanduser().resolve()
+    if in_evi_env:
+        allowed = direct.is_relative_to(work_root) or (
+            inbox_root is not None and direct.is_relative_to(inbox_root)
+        )
+        if not allowed:
+            raise ValueError(f"Absolute path outside workbench and EVI_INBOX is not allowed: {raw}")
     return direct
 
 

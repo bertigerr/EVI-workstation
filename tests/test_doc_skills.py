@@ -141,3 +141,91 @@ def test_doc_and_pdf_skills_support_inbox_outbox_and_valid_skill_tomls(tmp_path:
     )
     assert p_pdf.returncode == 0, p_pdf.stderr
     assert "Inbox PDF OK" in (outbox / "memo.txt").read_text(encoding="utf-8")
+
+
+def test_doc_reader_sparse_xlsx_workbook_order_bounds_and_path_confinement(tmp_path: Path) -> None:
+    import os
+
+    # 1. Sparse XLSX preserves column positions (empty column B must not shift C left)
+    #    and follows xl/workbook.xml sheet order rather than lexicographic sheet10 < sheet2
+    xlsx = tmp_path / "sparse.xlsx"
+    wb_xml = (
+        '<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="SecondFile" sheetId="1" r:id="rId2"/>'
+        '<sheet name="FirstFile" sheetId="2" r:id="rId1"/></sheets></workbook>'
+    )
+    rels_xml = (
+        '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" Target="worksheets/sheet2.xml"/>'
+        "</Relationships>"
+    )
+    sheet2_xml = (
+        '<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Product</t></is></c>'
+        '<c r="B1" t="inlineStr"><is><t>Qty</t></is></c>'
+        '<c r="C1" t="inlineStr"><is><t>Price</t></is></c></row>'
+        '<row r="2"><c r="A2" t="inlineStr"><is><t>Tile</t></is></c>'
+        '<c r="C2"><v>42</v></c></row></sheetData></worksheet>'
+    )
+    sheet1_xml = (
+        '<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>OtherSheet</t></is></c></row></sheetData></worksheet>'
+    )
+    with zipfile.ZipFile(xlsx, "w") as zf:
+        zf.writestr("xl/workbook.xml", wb_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet1_xml)
+        zf.writestr("xl/worksheets/sheet2.xml", sheet2_xml)
+
+    p1 = _run_tool("doc-reader", [str(xlsx), "--sheet", "1"])
+    assert p1.returncode == 0, p1.stderr
+    assert "| Product | Qty | Price |" in p1.stdout
+    assert "| Tile |  | 42 |" in p1.stdout
+
+    p2 = _run_tool("doc-reader", [str(xlsx), "--sheet", "2"])
+    assert p2.returncode == 0 and "OtherSheet" in p2.stdout
+
+    # Out-of-range sheet index MUST fail instead of silently clamping
+    p_bad = _run_tool("doc-reader", [str(xlsx), "--sheet", "9"])
+    assert p_bad.returncode == 1 and "out of range" in p_bad.stderr.lower()
+
+    # 2. Under EVI_WORK confinement, absolute paths outside EVI_WORK/EVI_INBOX are rejected
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("host secret data", encoding="utf-8")
+    env = {**os.environ, "EVI_WORK": str(work_dir)}
+    script = ROOT / "skills" / "doc-reader" / "scripts" / "run.py"
+    p_esc = subprocess.run(
+        [sys.executable, "-I", str(script), str(outside)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert p_esc.returncode == 1 and "not allowed" in p_esc.stderr.lower()
+
+    # 3. pdf-reader rejects --pages when pdftotext is absent instead of silently returning all pages
+    stream = zlib.compress(b"BT /F1 12 Tf (Page 1 text) Tj ET")
+    pdf = (
+        b"%PDF-1.4\n1 0 obj\n<< /Length "
+        + str(len(stream)).encode()
+        + b" >>\nstream\n"
+        + stream
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    pdf_path = tmp_path / "pages.pdf"
+    pdf_path.write_bytes(pdf)
+    pdf_script = ROOT / "skills" / "pdf-reader" / "scripts" / "run.py"
+    p_pages = subprocess.run(
+        [sys.executable, "-I", str(pdf_script), str(pdf_path), "--pages", "2-3"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PATH": "/nonexistent"},
+        timeout=15,
+        check=False,
+    )
+    assert p_pages.returncode == 1 and "pdftotext" in p_pages.stderr.lower()

@@ -582,3 +582,69 @@ def test_redirect_header_leak_blocked_and_path_imap_injection_rejected(tmp_path:
     escaped = _safe_imap_query('hello "world"\r\nLOGOUT')
     assert "\r" not in escaped and "\n" not in escaped
     assert escaped == 'hello \\"world\\"LOGOUT'
+
+
+def test_workstation_json_budget_partial_meta_slack_errors_and_query_escaping(tmp_path: Path) -> None:
+    from workstation.schema import WorkstationItem, WorkstationResponse
+
+    # 1. to_json() compacts/truncates cleanly to stay valid JSON under broker 16k stdout cap
+    big_items = tuple(
+        WorkstationItem(
+            id=f"ISSUE-{i}",
+            domain="tracker",
+            account="corp",
+            provider="jira_dc",
+            title=f"Large issue title {i}",
+            snippet="x" * 580,
+        )
+        for i in range(30)
+    )
+    resp_big = WorkstationResponse(ok=True, domain="tracker", action="search", account="corp", items=big_items)
+    encoded = resp_big.to_json()
+    assert len(encoded) <= 15_500
+    parsed = json.loads(encoded)
+    assert parsed["schema"] == "evi.workstation.v1" and parsed["truncated"] is True
+    assert parsed["count"] == len(parsed["items"]) and len(parsed["items"]) < 30
+
+    # 2. Slack application-level ok=False raises error; MS Graph $search escapes quotes; Confluence URL with '=' escaped
+    root = _seed_workspace(tmp_path)
+    tx_slack = FakeTransport({("partner_slack", "GET", "/conversations.list"): {"ok": False, "error": "invalid_auth"}})
+    code_s, resp_s = run_cli(
+        ["--root", str(root), "chat", "channels", "--account", "partner_slack"], transport=tx_slack
+    )
+    assert code_s == 1 and resp_s.ok is False and "invalid_auth" in (resp_s.error or "")
+
+    tx_mail = FakeTransport({("corp_outlook", "GET", "/me/messages"): {"value": []}})
+    code_m, _ = run_cli(
+        ["--root", str(root), "mail", "search", "--account", "corp_outlook", "--query", 'quote "test"'],
+        transport=tx_mail,
+    )
+    assert code_m == 0
+    mail_params = tx_mail.calls[-1][3]
+    assert mail_params is not None and mail_params["$search"] == '"quote \\"test\\""'
+
+    tx_wiki = FakeTransport({("corp_confluence", "GET", "/rest/api/search"): {"results": []}})
+    code_w, _ = run_cli(
+        ["--root", str(root), "wiki", "search", "--account", "corp_confluence", "--query", "https://example.org/?foo=bar"],
+        transport=tx_wiki,
+    )
+    assert code_w == 0
+    wiki_params = tx_wiki.calls[-1][3]
+    assert wiki_params is not None and 'text ~ "https://example.org/?foo=bar"' in wiki_params["cql"]
+
+    # 3. Multi-account partial failure surfaces meta.partial + accounts_failed, and enforces limit slicing
+    tx_multi = FakeTransport({
+        ("corp_confluence", "GET", "/rest/api/search"): {
+            "results": [{"content": {"id": f"p{i}", "title": f"Page {i}"}} for i in range(4)]
+        },
+        ("team_notion", "POST", "/v1/search"): TransportError("HTTP 503 upstream down"),
+    })
+    code_p, resp_p = run_cli(
+        ["--root", str(root), "wiki", "search", "--account", "all", "--query", "plan", "--limit", "2"],
+        transport=tx_multi,
+    )
+    assert code_p == 0 and resp_p.ok is True
+    assert resp_p.meta.get("partial") is True
+    assert resp_p.meta.get("accounts_succeeded") == ["corp_confluence"]
+    assert resp_p.meta.get("accounts_failed") == ["team_notion"]
+    assert resp_p.truncated is True and len(resp_p.items) == 2

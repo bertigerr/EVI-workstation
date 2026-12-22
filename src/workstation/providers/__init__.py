@@ -80,6 +80,7 @@ def execute_domain(
 
     all_items: list[WorkstationItem] = []
     errors: dict[str, str] = {}
+    succeeded: list[str] = []
     for acc in targets:
         try:
             cred = cfg.load_credential(acc.auth_ref)
@@ -98,24 +99,32 @@ def execute_domain(
                 limit=limit,
             )
             all_items.extend(items)
+            succeeded.append(acc.id)
         except (ConfigError, TransportError, ValueError, PermissionError, OSError) as exc:
             errors[acc.id] = str(exc)
 
     label = account if account else (targets[0].id if len(targets) == 1 else "all")
-    meta: dict[str, Any] = {"accounts_queried": [a.id for a in targets]}
+    meta: dict[str, Any] = {
+        "accounts_queried": [a.id for a in targets],
+        "accounts_succeeded": succeeded,
+    }
     if errors:
         meta["account_errors"] = errors
+        meta["accounts_failed"] = sorted(errors)
     if errors and not all_items:
         joined = "; ".join(f"{k}: {v}" for k, v in errors.items())
         return WorkstationResponse(ok=False, domain=domain, action=action, account=label, meta=meta, error=joined)
+    if errors:
+        meta["partial"] = True
 
     truncated = len(all_items) > limit and len(targets) > 1
+    out_items = all_items[:limit] if truncated else all_items
     return WorkstationResponse(
         ok=True,
         domain=domain,
         action=action,
         account=label,
-        items=tuple(all_items),
+        items=tuple(out_items),
         meta=meta,
         truncated=truncated,
     )

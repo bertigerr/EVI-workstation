@@ -79,5 +79,21 @@ class WorkstationResponse:
             payload["error"] = self.error
         return payload
 
-    def to_json(self) -> str:
-        return json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
+    def to_json(self, *, max_bytes: int = 15_500) -> str:
+        payload = self.to_dict()
+        pretty = json.dumps(payload, ensure_ascii=False, indent=2)
+        if len(pretty) <= max_bytes:
+            return pretty
+        compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if len(compact) <= max_bytes:
+            return compact
+        items = list(payload["items"])
+        while items:
+            items.pop()
+            payload["items"] = items
+            payload["count"] = len(items)
+            payload["truncated"] = True
+            compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            if len(compact) <= max_bytes:
+                return compact
+        return compact

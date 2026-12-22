@@ -98,13 +98,20 @@ def _run_imap(
             ids = [safe_numeric_id(item_id, "IMAP message UID")]
         else:
             if action == "unread":
-                criteria = "UNSEEN"
+                status, data = conn.uid("search", "UNSEEN")
             elif query:
-                criteria = f'TEXT "{_safe_imap_query(query)}"'
+                clean_q = _safe_imap_query(query)
+                if clean_q.isascii():
+                    status, data = conn.uid("search", f'TEXT "{clean_q}"')
+                else:
+                    # stdlib imaplib.IMAP4._command calls self.send(literal) with raw bytes
+                    conn.literal = clean_q.encode("utf-8")  # type: ignore[assignment]
+                    status, data = conn.uid("search", "CHARSET", "UTF-8", "TEXT")
             else:
-                criteria = "ALL"
-            status, data = conn.uid("search", "", criteria)
-            if status != "OK" or not data or not isinstance(data[0], bytes) or not data[0]:
+                status, data = conn.uid("search", "ALL")
+            if status != "OK":
+                raise TransportError(f"IMAP search failed with status {status!r}")
+            if not data or not isinstance(data[0], bytes) or not data[0]:
                 return []
             ids = [u.decode("ascii") for u in data[0].split()[-limit:][::-1]]
         for uid in ids:
@@ -244,7 +251,8 @@ def run_mail(
             if action == "unread":
                 params["$filter"] = "isRead eq false"
             elif query:
-                params["$search"] = f'"{query}"'
+                escaped = query.replace("\\", "\\\\").replace('"', '\\"')
+                params["$search"] = f'"{escaped}"'
             data = transport.request_json(acc, cred, "GET", "/me/messages", params=params)
             return [_msgraph_item(acc, m) for m in (data.get("value") or []) if isinstance(m, dict)]
         if action == "read":

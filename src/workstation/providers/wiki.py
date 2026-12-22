@@ -1,6 +1,7 @@
 """Knowledge base / wiki adapters: Confluence DC/Server, Confluence Cloud, Notion."""
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from workstation.config import AccountConfig, Credential
@@ -111,11 +112,14 @@ def run_wiki(
     if acc.provider in {"confluence_dc", "confluence_cloud"}:
         prefix = _confluence_prefix(acc)
         if action == "search":
-            cql = (
-                query
-                if "~" in query or "=" in query
-                else f'type = page AND text ~ "{_escape_cql_string(query)}"'
+            is_cql = bool(
+                re.search(
+                    r"\b(?:type|space|title|text|label|creator|contributor|ancestor|parent|id)\s*(?:=|!=|~|!~|\bin\b)",
+                    query,
+                    re.IGNORECASE,
+                )
             )
+            cql = query if is_cql else f'type = page AND text ~ "{_escape_cql_string(query)}"'
             data = transport.request_json(
                 acc, cred, "GET", f"{prefix}/search", params={"cql": cql, "limit": str(limit)}
             )
