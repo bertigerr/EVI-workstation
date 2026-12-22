@@ -5,6 +5,7 @@ import argparse
 import csv
 import io
 import json
+import os
 import sys
 import zipfile
 from pathlib import Path
@@ -121,15 +122,57 @@ def _read_delimited(path: Path, *, delimiter: str, max_rows: int) -> str:
     return _format_table(rows, header_note=f"rows={len(rows)}")
 
 
+def _resolve_input_path(raw: str) -> Path:
+    inbox_env = os.environ.get("EVI_INBOX", "").strip()
+    if raw.startswith("@inbox/"):
+        if not inbox_env:
+            raise FileNotFoundError(f"EVI_INBOX is not mounted for {raw}")
+        inbox_root = Path(inbox_env).resolve()
+        rel = raw.removeprefix("@inbox/")
+        cand = (inbox_root / rel).resolve()
+        if not cand.is_relative_to(inbox_root) or cand == inbox_root:
+            raise ValueError(f"Invalid inbox path: {raw}")
+        return cand
+    direct = Path(raw).expanduser().resolve()
+    if direct.is_file():
+        return direct
+    if inbox_env and not Path(raw).is_absolute():
+        inbox_root = Path(inbox_env).resolve()
+        cand = (inbox_root / raw).resolve()
+        if cand.is_relative_to(inbox_root) and cand.is_file():
+            return cand
+    return direct
+
+
+def _write_outbox(filename: str, content: str) -> Path:
+    outbox_env = os.environ.get("EVI_OUTBOX", "").strip()
+    if not outbox_env:
+        raise ValueError("--out requires EVI_OUTBOX to be mounted")
+    clean = filename.strip()
+    if not clean or "/" in clean or "\\" in clean or ".." in clean or clean.startswith("."):
+        raise ValueError(f"Invalid --out filename: {filename!r}")
+    outbox_root = Path(outbox_env).resolve()
+    target = (outbox_root / clean).resolve()
+    if not target.is_relative_to(outbox_root) or target.parent != outbox_root:
+        raise ValueError(f"Invalid --out destination: {filename!r}")
+    target.write_text(content, encoding="utf-8")
+    return target
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="doc-reader", description="Read DOCX/XLSX/CSV/TSV/JSON/text safely")
-    parser.add_argument("path", help="Local file path")
+    parser.add_argument("path", help="Local file path (in target workbench or $EVI_INBOX)")
     parser.add_argument("--sheet", type=int, default=1, help="1-based sheet index for XLSX (default: 1)")
     parser.add_argument("--max-rows", type=int, default=100, help="Max rows for XLSX/CSV/TSV (default: 100)")
     parser.add_argument("--max-chars", type=int, default=12_000, help="Max output characters (<= 15000)")
+    parser.add_argument("--out", default="", help="Optional output filename to save extracted Markdown in $EVI_OUTBOX")
     args = parser.parse_args(argv)
 
-    target = Path(args.path).expanduser().resolve()
+    try:
+        target = _resolve_input_path(args.path)
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     if not target.is_file() or target.is_symlink():
         print(f"Error: file not found: {args.path}", file=sys.stderr)
         return 1
@@ -162,6 +205,14 @@ def main(argv: list[str] | None = None) -> int:
     truncated = len(text) > max_chars
     body = text[:max_chars]
     header = f"[doc-reader file={target.name} ext={ext or 'txt'} chars={len(body)}/{len(text)} truncated={truncated}]"
+    if args.out.strip():
+        try:
+            saved = _write_outbox(args.out, text.rstrip() + "\n")
+        except (OSError, ValueError) as exc:
+            print(f"Error: failed writing outbox file: {exc}", file=sys.stderr)
+            return 1
+        print(f"{header} outbox={saved.name}\n{body}")
+        return 0
     print(f"{header}\n{body}")
     return 0
 

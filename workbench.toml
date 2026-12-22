@@ -1,6 +1,7 @@
 [workbench]
 id = "workstation"
 name = "Corporate Workstation"
+role = "toolbox"
 default_profile = "text_only"
 
 [toolbox]

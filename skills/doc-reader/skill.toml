@@ -1,0 +1,44 @@
+[skill]
+title = "Document Reader"
+summary = "Extract bounded Markdown/text from DOCX, XLSX, CSV, TSV, JSON, or text files."
+kind = "document"
+mode = "read"
+targets_workbench = true
+
+[io]
+accepts_files = [".docx", ".xlsx", ".csv", ".tsv", ".json", ".jsonl", ".md", ".txt"]
+produces_files = true
+max_output_files = 1
+
+[[args]]
+name = "path"
+type = "file"
+required = true
+description = "Relative file path in target workbench or filename in $EVI_INBOX"
+
+[[args]]
+name = "sheet"
+flag = "--sheet"
+type = "integer"
+default = "1"
+description = "1-based sheet index for XLSX"
+
+[[args]]
+name = "max_rows"
+flag = "--max-rows"
+type = "integer"
+default = "100"
+description = "Max rows for XLSX/CSV/TSV"
+
+[[args]]
+name = "max_chars"
+flag = "--max-chars"
+type = "integer"
+default = "12000"
+description = "Maximum output characters (<= 15000)"
+
+[[args]]
+name = "out"
+flag = "--out"
+type = "string"
+description = "Optional output filename to emit in $EVI_OUTBOX (e.g. table.md)"

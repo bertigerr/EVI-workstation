@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import os
 import re
 import shutil
 import subprocess
@@ -101,14 +102,56 @@ def _extract_pdftotext(path: Path, start: int | None, end: int | None) -> str | 
     return proc.stdout.strip()
 
 
+def _resolve_input_path(raw: str) -> Path:
+    inbox_env = os.environ.get("EVI_INBOX", "").strip()
+    if raw.startswith("@inbox/"):
+        if not inbox_env:
+            raise FileNotFoundError(f"EVI_INBOX is not mounted for {raw}")
+        inbox_root = Path(inbox_env).resolve()
+        rel = raw.removeprefix("@inbox/")
+        cand = (inbox_root / rel).resolve()
+        if not cand.is_relative_to(inbox_root) or cand == inbox_root:
+            raise ValueError(f"Invalid inbox path: {raw}")
+        return cand
+    direct = Path(raw).expanduser().resolve()
+    if direct.is_file():
+        return direct
+    if inbox_env and not Path(raw).is_absolute():
+        inbox_root = Path(inbox_env).resolve()
+        cand = (inbox_root / raw).resolve()
+        if cand.is_relative_to(inbox_root) and cand.is_file():
+            return cand
+    return direct
+
+
+def _write_outbox(filename: str, content: str) -> Path:
+    outbox_env = os.environ.get("EVI_OUTBOX", "").strip()
+    if not outbox_env:
+        raise ValueError("--out requires EVI_OUTBOX to be mounted")
+    clean = filename.strip()
+    if not clean or "/" in clean or "\\" in clean or ".." in clean or clean.startswith("."):
+        raise ValueError(f"Invalid --out filename: {filename!r}")
+    outbox_root = Path(outbox_env).resolve()
+    target = (outbox_root / clean).resolve()
+    if not target.is_relative_to(outbox_root) or target.parent != outbox_root:
+        raise ValueError(f"Invalid --out destination: {filename!r}")
+    target.write_text(content, encoding="utf-8")
+    return target
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="pdf-reader", description="Extract bounded text from a local PDF")
-    parser.add_argument("path", help="Path to local PDF file")
+    parser.add_argument("path", help="Path to local PDF file (in target workbench or $EVI_INBOX)")
     parser.add_argument("--pages", default="", help="Optional page or range, e.g. 1-5")
     parser.add_argument("--max-chars", type=int, default=12_000, help="Maximum output characters (<= 15000)")
+    parser.add_argument("--out", default="", help="Optional output filename to save extracted text in $EVI_OUTBOX")
     args = parser.parse_args(argv)
 
-    target = Path(args.path).expanduser().resolve()
+    try:
+        target = _resolve_input_path(args.path)
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     if not target.is_file() or target.is_symlink():
         print(f"Error: PDF file not found: {args.path}", file=sys.stderr)
         return 1
@@ -134,6 +177,14 @@ def main(argv: list[str] | None = None) -> int:
     truncated = len(text) > max_chars
     body = text[:max_chars]
     header = f"[pdf-reader file={target.name} engine={engine} chars={len(body)}/{len(text)} truncated={truncated}]"
+    if args.out.strip():
+        try:
+            saved = _write_outbox(args.out, f"{header}\n{text}\n")
+        except (OSError, ValueError) as exc:
+            print(f"Error: failed writing outbox file: {exc}", file=sys.stderr)
+            return 1
+        print(f"{header} outbox={saved.name}\n{body}")
+        return 0
     print(f"{header}\n{body}")
     return 0
 

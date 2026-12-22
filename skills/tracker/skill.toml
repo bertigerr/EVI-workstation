@@ -1,0 +1,46 @@
+[skill]
+title = "Issue Tracker"
+summary = "Query Jira, GitLab Issues, and GitHub Issues or prepare draft comments."
+kind = "connector"
+mode = "draft"
+card_schema = "evi.workstation.v1"
+
+[[args]]
+name = "action"
+type = "enum"
+required = true
+default = "my-open"
+choices = ["search", "my-open", "get", "draft-comment"]
+description = "Tracker operation"
+
+[[args]]
+name = "query"
+flag = "--query"
+type = "string"
+description = "JQL or search text (for search)"
+
+[[args]]
+name = "id"
+flag = "--id"
+type = "string"
+description = "Issue key or ID (for get/draft-comment)"
+
+[[args]]
+name = "body"
+flag = "--body"
+type = "string"
+description = "Draft comment text (for draft-comment)"
+
+[[args]]
+name = "account"
+flag = "--account"
+type = "string"
+default = "all"
+description = "Account ID or 'all'"
+
+[[args]]
+name = "limit"
+flag = "--limit"
+type = "integer"
+default = "20"
+description = "Maximum items returned"

@@ -1,0 +1,14 @@
+{
+  "cases": [
+    {
+      "name": "csv-inbox-and-outbox",
+      "args": ["@inbox/sample.csv", "--out", "table.md"],
+      "inbox_files": {
+        "sample.csv": "sku,price\nITEM-1,19.5\n"
+      },
+      "expected_exit_code": 0,
+      "expect_stdout_contains": ["| sku | price |", "| ITEM-1 | 19.5 |"],
+      "expect_outbox_files": ["table.md"]
+    }
+  ]
+}

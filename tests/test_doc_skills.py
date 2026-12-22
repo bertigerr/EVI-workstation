@@ -75,3 +75,69 @@ def test_doc_reader_handles_docx_xlsx_and_csv(tmp_path: Path) -> None:
     p_csv = _run_tool("doc-reader", [str(csv_path)])
     assert p_csv.returncode == 0
     assert "| id | total |" in p_csv.stdout and "| 101 | 55.5 |" in p_csv.stdout
+
+
+def test_doc_and_pdf_skills_support_inbox_outbox_and_valid_skill_tomls(tmp_path: Path) -> None:
+    import os
+    import tomllib
+
+    # Verify workbench role and every skill.toml parses cleanly.
+    wb_cfg = tomllib.loads((ROOT / "workbench.toml").read_text(encoding="utf-8"))
+    assert wb_cfg["workbench"]["role"] == "toolbox"
+    for slug in ("workstation", "tracker", "wiki", "chat", "mail", "code", "pdf-reader", "doc-reader"):
+        mf = tomllib.loads((ROOT / "skills" / slug / "skill.toml").read_text(encoding="utf-8"))
+        assert mf["skill"]["title"] and mf["skill"]["summary"]
+
+    inbox = tmp_path / "inbox"
+    outbox = tmp_path / "outbox"
+    inbox.mkdir()
+    outbox.mkdir()
+    (inbox / "sales.csv").write_text("sku,eur\nA1,12.5\n", encoding="utf-8")
+    env = {**os.environ, "EVI_INBOX": str(inbox), "EVI_OUTBOX": str(outbox)}
+
+    script = ROOT / "skills" / "doc-reader" / "scripts" / "run.py"
+    proc = subprocess.run(
+        [sys.executable, "-I", str(script), "@inbox/sales.csv", "--out", "sales.md"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "| sku | eur |" in proc.stdout
+    assert (outbox / "sales.md").is_file()
+    assert "| A1 | 12.5 |" in (outbox / "sales.md").read_text(encoding="utf-8")
+
+    # Reject path traversal in --out
+    bad = subprocess.run(
+        [sys.executable, "-I", str(script), "sales.csv", "--out", "../escape.md"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert bad.returncode == 1
+
+    # Verify pdf-reader reads from EVI_INBOX and writes to EVI_OUTBOX
+    stream = zlib.compress(b"BT /F1 12 Tf (Inbox PDF OK) Tj ET")
+    pdf = (
+        b"%PDF-1.4\n1 0 obj\n<< /Length "
+        + str(len(stream)).encode()
+        + b" >>\nstream\n"
+        + stream
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    (inbox / "memo.pdf").write_bytes(pdf)
+    pdf_script = ROOT / "skills" / "pdf-reader" / "scripts" / "run.py"
+    p_pdf = subprocess.run(
+        [sys.executable, "-I", str(pdf_script), "memo.pdf", "--out", "memo.txt"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert p_pdf.returncode == 0, p_pdf.stderr
+    assert "Inbox PDF OK" in (outbox / "memo.txt").read_text(encoding="utf-8")

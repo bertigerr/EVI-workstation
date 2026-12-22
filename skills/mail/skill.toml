@@ -1,0 +1,58 @@
+[skill]
+title = "Corporate Mail"
+summary = "Read unread mail, search messages, or save drafts across Outlook, Gmail, and IMAP."
+kind = "connector"
+mode = "draft"
+card_schema = "evi.workstation.v1"
+
+[[args]]
+name = "action"
+type = "enum"
+required = true
+default = "unread"
+choices = ["unread", "search", "read", "draft"]
+description = "Mail operation"
+
+[[args]]
+name = "query"
+flag = "--query"
+type = "string"
+description = "Search query"
+
+[[args]]
+name = "id"
+flag = "--id"
+type = "string"
+description = "Message ID or UID"
+
+[[args]]
+name = "to"
+flag = "--to"
+type = "string"
+description = "Draft recipient email"
+
+[[args]]
+name = "subject"
+flag = "--subject"
+type = "string"
+description = "Draft subject"
+
+[[args]]
+name = "body"
+flag = "--body"
+type = "string"
+description = "Draft message body"
+
+[[args]]
+name = "account"
+flag = "--account"
+type = "string"
+default = "all"
+description = "Account ID or 'all'"
+
+[[args]]
+name = "limit"
+flag = "--limit"
+type = "integer"
+default = "20"
+description = "Maximum items returned"

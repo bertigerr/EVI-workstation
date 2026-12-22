@@ -1,0 +1,21 @@
+[skill]
+title = "Workstation Status"
+summary = "Inspect configured corporate accounts, auth readiness, and live connectivity."
+kind = "connector"
+mode = "read"
+card_schema = "evi.workstation.v1"
+
+[[args]]
+name = "action"
+type = "enum"
+required = true
+default = "status"
+choices = ["status", "ping"]
+description = "Offline config status or live read-only connectivity ping"
+
+[[args]]
+name = "account"
+flag = "--account"
+type = "string"
+default = "all"
+description = "Account ID or 'all'"
