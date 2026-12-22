@@ -299,13 +299,18 @@ def _read_private_file_text(path: Path) -> str:
 
 def _resolve_field_secret(raw: str) -> str:
     val = raw.strip()
+    if val.startswith(("keyring://", "pass://", "op://", "systemd-creds://", "vault://")):
+        raise ConfigError("Unsupported credential reference; migrate to env:// or an absolute file:// reference")
     if not val or not any(val.startswith(s) for s in _SECRET_REF_SCHEMES):
         return val
     if val.startswith("env://"):
         var = val.removeprefix("env://").strip()
         if not _ENV_VAR_RE.fullmatch(var):
             raise ConfigError(f"Invalid env:// variable name: {var!r}")
-        return os.environ.get(var, "").strip()
+        resolved = os.environ.get(var, "").strip()
+        if not resolved:
+            raise ConfigError("Credential variable unavailable in this process; use an absolute file:// for brokers")
+        return resolved
     if val.startswith("file://"):
         return _read_private_file_text(Path(val.removeprefix("file://")))
     return val

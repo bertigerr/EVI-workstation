@@ -543,6 +543,12 @@ def test_credential_permissions_symlinks_and_external_secret_refs(
     jira_cred.write_text(json.dumps({"type": "bearer", "token": "env://WS_TEST_TOKEN"}), encoding="utf-8")
     jira_cred.chmod(0o600)
     assert cfg.load_credential("corp_jira").token == "from-env-secret-999"
+    monkeypatch.delenv("WS_TEST_TOKEN")
+    with pytest.raises(ConfigError, match="unavailable"):
+        cfg.load_credential("corp_jira")
+    jira_cred.write_text(json.dumps({"type": "bearer", "token": "keyring://legacy/reference"}))
+    with pytest.raises(ConfigError, match="Unsupported credential reference"):
+        cfg.load_credential("corp_jira")
 
     jira_cred.write_text(json.dumps({"type": "bearer", "token": f"file://{ext_key}"}), encoding="utf-8")
     jira_cred.chmod(0o600)
