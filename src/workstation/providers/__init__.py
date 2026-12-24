@@ -17,12 +17,97 @@ from workstation.providers.wiki import NOTION_VERSION, run_wiki
 from workstation.schema import WorkstationItem, WorkstationResponse
 
 PROVIDER_CATALOG: dict[str, tuple[str, ...]] = {
-    "tracker": ("jira_dc", "jira_cloud", "gitlab_issues", "github_issues"),
-    "wiki": ("confluence_dc", "confluence_cloud", "notion"),
-    "chat": ("rocketchat", "slack", "telegram"),
-    "mail": ("msgraph", "gmail", "imap"),
-    "code": ("gitlab", "github"),
+    "tracker": ("jira_dc", "jira_cloud", "gitlab_issues", "github_issues", "custom"),
+    "wiki": ("confluence_dc", "confluence_cloud", "notion", "custom"),
+    "chat": ("rocketchat", "slack", "telegram", "custom"),
+    "mail": ("msgraph", "gmail", "imap", "custom"),
+    "code": ("gitlab", "github", "custom"),
 }
+
+
+def _safe_custom_path(raw: str) -> str:
+    clean = raw.strip()
+    if not clean or clean == "/":
+        return ""
+    if (
+        "://" in clean
+        or "\\" in clean
+        or "?" in clean
+        or "#" in clean
+        or any(ord(ch) < 32 or ch.isspace() for ch in clean)
+    ):
+        raise ValueError(f"Invalid custom endpoint path: {raw!r}")
+    parts = [p for p in clean.split("/") if p]
+    if any(p in {".", ".."} for p in parts):
+        raise ValueError(f"Path traversal not allowed in custom endpoint path: {raw!r}")
+    return "/" + "/".join(urllib.parse.quote(p, safe="._:@-") for p in parts)
+
+
+def _run_custom(
+    acc: AccountConfig,
+    cred: Credential,
+    transport: JsonTransport,
+    action: str,
+    *,
+    query: str = "",
+    item_id: str = "",
+    title: str = "",
+    body: str = "",
+    limit: int = 20,
+) -> list[WorkstationItem]:
+    path = _safe_custom_path(item_id)
+    if action in {"draft", "post", "create"}:
+        req_mode = "draft" if action == "draft" else "read_write"
+        acc.require_mode(req_mode)
+        payload: dict[str, Any] = {}
+        if title:
+            payload["title"] = title
+        if body:
+            payload["body"] = body
+        data = transport.request_json(acc, cred, "POST", path, body=payload, required_mode=req_mode)
+    else:
+        params = {"q": query} if query else None
+        data = transport.request_json(acc, cred, "GET", path, params=params)
+
+    records: list[Any]
+    if isinstance(data, list):
+        records = data[:limit]
+    elif isinstance(data, dict):
+        for key in ("items", "results", "data", "values"):
+            if isinstance(data.get(key), list):
+                records = data[key][:limit]
+                break
+        else:
+            records = [data]
+    else:
+        records = [{"value": data}]
+
+    items: list[WorkstationItem] = []
+    for idx, rec in enumerate(records):
+        if isinstance(rec, dict):
+            rid = str(rec.get("id") or rec.get("key") or rec.get("slug") or f"item-{idx + 1}")
+            rtitle = str(rec.get("title") or rec.get("name") or rec.get("subject") or rid)
+            rurl = str(rec.get("url") or rec.get("html_url") or rec.get("web_url") or "")
+            raw_snip = str(rec.get("snippet") or rec.get("description") or rec.get("summary") or rec)
+        else:
+            rid = f"item-{idx + 1}"
+            rtitle = acc.display_name
+            rurl = ""
+            raw_snip = str(rec)
+        items.append(
+            WorkstationItem(
+                id=rid,
+                domain=acc.domain,
+                account=acc.id,
+                provider="custom",
+                title=rtitle[:200],
+                subtitle=f"{acc.display_name} · custom",
+                url=rurl if rurl.startswith("https://") else "",
+                snippet=raw_snip[: acc.max_snippet_chars],
+                badges=("custom",),
+            )
+        )
+    return items
 
 
 def _dispatch_one(
@@ -40,6 +125,10 @@ def _dispatch_one(
     body: str = "",
     limit: int = 20,
 ) -> list[WorkstationItem]:
+    if acc.provider == "custom":
+        return _run_custom(
+            acc, cred, transport, action, query=query, item_id=item_id, title=title, body=body, limit=limit
+        )
     if acc.domain == "tracker":
         return run_tracker(acc, cred, transport, action, query=query, item_id=item_id, body=body, limit=limit)
     if acc.domain == "wiki":
@@ -138,7 +227,12 @@ def workstation_status(cfg: WorkstationConfig) -> WorkstationResponse:
     for acc in cfg.accounts.values():
         perm_issue = cfg.credential_permission_issue(acc.auth_ref)
         ready = (not perm_issue) and cfg.has_credential(acc.auth_ref)
-        status_badge = "ready" if ready else ("insecure_creds" if perm_issue else "missing_creds")
+        if not acc.enabled:
+            status_badge = "disabled"
+        elif ready:
+            status_badge = "ready"
+        else:
+            status_badge = "insecure_creds" if perm_issue else "missing_creds"
         badges: tuple[str, ...] = (acc.provider, acc.mode, status_badge)
         if acc.default:
             badges = (*badges, "default")
@@ -153,7 +247,8 @@ def workstation_status(cfg: WorkstationConfig) -> WorkstationResponse:
                 url=acc.base_url if acc.base_url.startswith("https://") else "",
                 badges=badges,
                 extra={
-                    "ready": ready,
+                    "ready": ready and acc.enabled,
+                    "enabled": acc.enabled,
                     "mode": acc.mode,
                     "default": acc.default,
                     "has_ca_bundle": bool(acc.ca_bundle),
@@ -237,6 +332,12 @@ def _probe_account(acc: AccountConfig, cred: Credential, transport: JsonTranspor
     if p in {"github", "github_issues"}:
         data = transport.request_json(acc, cred, "GET", "/user")
         return str(data.get("login") or data.get("name") or "ok")
+    if p == "custom":
+        health_path = _safe_custom_path(str(acc.extra.get("health_path", "")))
+        data = transport.request_json(acc, cred, "GET", health_path)
+        if isinstance(data, dict):
+            return str(data.get("user") or data.get("name") or data.get("status") or "ok")
+        return "ok"
     raise ValueError(f"Unsupported provider for ping: {p!r}")
 
 

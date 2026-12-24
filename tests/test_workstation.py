@@ -695,3 +695,78 @@ def test_workstation_json_budget_partial_meta_slack_errors_and_query_escaping(tm
     assert resp_p.meta.get("accounts_succeeded") == ["corp_confluence"]
     assert resp_p.meta.get("accounts_failed") == ["team_notion"]
     assert resp_p.truncated is True and len(resp_p.items) == 2
+
+
+def test_workstation_set_mode_cli(tmp_path: Path) -> None:
+    root = _seed_workspace(tmp_path)
+    code, resp = run_cli(
+        ["--root", str(root), "workstation", "set-mode", "--account", "corp_jira", "--mode", "read_write"]
+    )
+    assert code == 0 and resp.ok is True
+    assert resp.meta.get("mode") == "read_write"
+    assert WorkstationConfig.load(root=root).accounts["corp_jira"].mode == "read_write"
+
+    code2, resp2 = run_cli(
+        ["--root", str(root), "workstation", "set-mode", "--account", "corp_jira", "--mode", "read_only"]
+    )
+    assert code2 == 0 and resp2.ok is True
+    assert WorkstationConfig.load(root=root).accounts["corp_jira"].mode == "read_only"
+
+    # Toggle enabled=false pauses account without removing credentials, then enabled=true restores it
+    code3, resp3 = run_cli(
+        ["--root", str(root), "workstation", "set-mode", "--account", "corp_jira", "--enabled", "false"]
+    )
+    assert code3 == 0 and resp3.ok is True and resp3.meta.get("enabled") is False
+    cfg_disabled = WorkstationConfig.load(root=root)
+    assert cfg_disabled.accounts["corp_jira"].enabled is False
+    assert cfg_disabled.accounts_for_domain("tracker") == []
+    assert cfg_disabled.has_credential("corp_jira") is True
+    code_err, resp_err = run_cli(["--root", str(root), "tracker", "get", "--account", "corp_jira", "--id", "ENG-1"])
+    assert code_err == 1 and "disabled" in (resp_err.error or "").lower()
+
+    code4, resp4 = run_cli(
+        ["--root", str(root), "workstation", "set-mode", "--account", "corp_jira", "--enabled", "true"]
+    )
+    assert code4 == 0 and resp4.ok is True and resp4.meta.get("enabled") is True
+    assert len(WorkstationConfig.load(root=root).accounts_for_domain("tracker")) == 1
+
+
+def test_custom_provider_get_ping_and_mode_guard(tmp_path: Path) -> None:
+    root = _seed_workspace(tmp_path)
+    ws_toml = root / "workstation.toml"
+    ws_toml.write_text(
+        ws_toml.read_text(encoding="utf-8")
+        + '\n[accounts.custom_forge]\n'
+        + 'domain = "code"\n'
+        + 'provider = "custom"\n'
+        + 'label = "Gitea"\n'
+        + 'base_url = "https://git.corp.internal/api/v1"\n'
+        + 'auth_ref = "custom_forge"\n'
+        + 'mode = "read_only"\n',
+        encoding="utf-8",
+    )
+    cred_path = root / ".creds" / "custom_forge.json"
+    cred_path.write_text(json.dumps({"type": "header", "header": "X-API-Key", "token": "gitea-tok"}), encoding="utf-8")
+    cred_path.chmod(0o600)
+
+    tx = FakeTransport(
+        {
+            ("custom_forge", "GET", ""): {"status": "healthy"},
+            ("custom_forge", "GET", "/repos"): [{"id": "r1", "name": "core-service", "description": "Main repo"}],
+        }
+    )
+    code_p, ping_resp = run_cli(["--root", str(root), "workstation", "ping", "--account", "custom_forge"], transport=tx)
+    assert code_p == 0 and ping_resp.ok is True and ping_resp.items[0].author == "healthy"
+
+    code_g, get_resp = run_cli(
+        ["--root", str(root), "code", "get", "--account", "custom_forge", "--id", "/repos"], transport=tx
+    )
+    assert code_g == 0 and get_resp.ok is True and get_resp.items[0].title == "core-service"
+
+    # Mutating post blocked in read_only mode
+    code_w, write_resp = run_cli(
+        ["--root", str(root), "code", "post", "--account", "custom_forge", "--id", "/repos", "--body", "hi"],
+        transport=tx,
+    )
+    assert code_w == 1 and write_resp.ok is False and "read_only" in (write_resp.error or "")
+

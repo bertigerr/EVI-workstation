@@ -5,8 +5,8 @@ import argparse
 from collections.abc import Sequence
 from pathlib import Path
 
-from workstation import DOMAINS, __version__
-from workstation.config import ConfigError, WorkstationConfig
+from workstation import DOMAINS, MODES, __version__
+from workstation.config import ConfigError, WorkstationConfig, set_account_permissions
 from workstation.http import JsonTransport
 from workstation.providers import execute_domain, workstation_ping, workstation_status
 from workstation.schema import WorkstationResponse
@@ -24,8 +24,16 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="domain", required=True)
 
     p_ws = sub.add_parser("workstation", help="Inspect accounts, auth readiness, live connectivity, and providers")
-    p_ws.add_argument("action", choices=("status", "accounts", "ping"), default="status", nargs="?")
-    p_ws.add_argument("--account", default=None, help="Account ID for ping, or 'all'")
+    p_ws.add_argument("action", choices=("status", "accounts", "ping", "set-mode"), default="status", nargs="?")
+    p_ws.add_argument("--account", default=None, help="Account ID for ping/set-mode, or 'all'")
+    p_ws.add_argument("--mode", choices=sorted(MODES), default=None, help="Target mode for set-mode")
+    p_ws.add_argument("--enabled", choices=("true", "false"), default=None, help="Enable or disable an account")
+    p_ws.add_argument(
+        "--allow-insecure-http",
+        choices=("true", "false"),
+        default=None,
+        help="Optional allow_insecure_http flag for set-mode",
+    )
 
     for dom in DOMAINS:
         p = sub.add_parser(dom, help=f"Run {dom} domain action")
@@ -57,6 +65,40 @@ def run_cli(
         return 1, resp
 
     if ns.domain == "workstation":
+        if ns.action == "set-mode":
+            if not ns.account:
+                resp = WorkstationResponse(
+                    ok=False, domain="workstation", action="set-mode", account="", error="--account is required"
+                )
+                return 1, resp
+            allow_http: bool | None = None
+            if ns.allow_insecure_http is not None:
+                allow_http = ns.allow_insecure_http == "true"
+            enabled_flag: bool | None = None
+            if ns.enabled is not None:
+                enabled_flag = ns.enabled == "true"
+            try:
+                updated = set_account_permissions(
+                    ns.root,
+                    ns.account,
+                    mode=ns.mode,
+                    enabled=enabled_flag,
+                    allow_insecure_http=allow_http,
+                    config_path=ns.config,
+                )
+            except ConfigError as exc:
+                resp = WorkstationResponse(
+                    ok=False, domain="workstation", action="set-mode", account=str(ns.account), error=str(exc)
+                )
+                return 1, resp
+            resp = WorkstationResponse(
+                ok=True,
+                domain="workstation",
+                action="set-mode",
+                account=str(updated["account"]),
+                meta=updated,
+            )
+            return 0, resp
         if ns.action == "ping":
             resp = workstation_ping(cfg, account=ns.account, transport=transport)
         else:

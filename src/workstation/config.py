@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,6 +36,7 @@ class AccountConfig:
     auth_ref: str
     label: str = ""
     mode: str = "read_only"
+    enabled: bool = True
     default: bool = False
     ca_bundle: str | None = None
     timeout_sec: int = 15
@@ -146,7 +148,7 @@ class WorkstationConfig:
             if not ACCOUNT_ID_RE.match(auth_ref):
                 raise ConfigError(f"Account {acc_id!r} has invalid auth_ref {auth_ref!r}")
             known = {
-                "domain", "provider", "base_url", "auth_ref", "label", "mode", "default",
+                "domain", "provider", "base_url", "auth_ref", "label", "mode", "enabled", "default",
                 "ca_bundle", "timeout_sec", "max_response_bytes", "max_snippet_chars",
                 "allow_insecure_http",
             }
@@ -159,6 +161,7 @@ class WorkstationConfig:
                 auth_ref=auth_ref,
                 label=str(entry.get("label", "")).strip(),
                 mode=mode,
+                enabled=bool(entry.get("enabled", True)),
                 default=bool(entry.get("default", False)),
                 ca_bundle=str(entry["ca_bundle"]).strip() if entry.get("ca_bundle") else None,
                 timeout_sec=int(entry.get("timeout_sec", def_timeout)),
@@ -169,17 +172,12 @@ class WorkstationConfig:
             )
         return cls(root=base, creds_dir=creds_dir, accounts=accounts)
 
-    def accounts_for_domain(self, domain: str) -> list[AccountConfig]:
-        return [a for a in self.accounts.values() if a.domain == domain]
+    def accounts_for_domain(self, domain: str, *, include_disabled: bool = False) -> list[AccountConfig]:
+        return [a for a in self.accounts.values() if a.domain == domain and (include_disabled or a.enabled)]
 
     def resolve_accounts(self, domain: str, account_selector: str | None = None) -> list[AccountConfig]:
-        """Resolve one account, default account for domain, or all accounts ('all')."""
-        domain_accounts = self.accounts_for_domain(domain)
-        if not domain_accounts:
-            raise ConfigError(f"No accounts configured for domain {domain!r}")
-        if account_selector == "all":
-            return domain_accounts
-        if account_selector:
+        """Resolve one account, default account for domain, or all enabled accounts ('all')."""
+        if account_selector and account_selector != "all":
             acc = self.accounts.get(account_selector)
             if acc is None:
                 raise ConfigError(f"Unknown account {account_selector!r}")
@@ -187,7 +185,14 @@ class WorkstationConfig:
                 raise ConfigError(
                     f"Account {account_selector!r} belongs to domain {acc.domain!r}, not {domain!r}"
                 )
+            if not acc.enabled:
+                raise ConfigError(f"Account {account_selector!r} is disabled")
             return [acc]
+        domain_accounts = self.accounts_for_domain(domain)
+        if not domain_accounts:
+            raise ConfigError(f"No enabled accounts configured for domain {domain!r}")
+        if account_selector == "all":
+            return domain_accounts
         defaults = [a for a in domain_accounts if a.default]
         if len(defaults) == 1:
             return defaults
@@ -314,3 +319,108 @@ def _resolve_field_secret(raw: str) -> str:
     if val.startswith("file://"):
         return _read_private_file_text(Path(val.removeprefix("file://")))
     return val
+
+
+def set_account_permissions(
+    root: Path | None,
+    account_id: str,
+    *,
+    mode: str | None = None,
+    enabled: bool | None = None,
+    allow_insecure_http: bool | None = None,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Atomically update `mode`, `enabled`, and/or `allow_insecure_http` for an account in workstation.toml."""
+    clean_id = account_id.strip()
+    if not ACCOUNT_ID_RE.fullmatch(clean_id):
+        raise ConfigError(f"Invalid account id: {account_id!r}")
+    if mode is None and enabled is None and allow_insecure_http is None:
+        raise ConfigError("Provide mode, enabled, and/or allow_insecure_http")
+    if mode is not None and mode not in MODES:
+        raise ConfigError(f"Invalid mode {mode!r}; expected one of {sorted(MODES)}")
+    if enabled is not None and type(enabled) is not bool:
+        raise ConfigError("enabled must be a boolean")
+    if allow_insecure_http is not None and type(allow_insecure_http) is not bool:
+        raise ConfigError("allow_insecure_http must be a boolean")
+
+    base = WorkstationConfig.discover_root(root)
+    cfg_file = config_path if config_path is not None else (base / "workstation.toml")
+    if cfg_file.is_symlink():
+        raise ConfigError(f"workstation.toml must not be a symlink: {cfg_file}")
+    if not cfg_file.is_file():
+        raise ConfigError(f"Missing workstation.toml at {cfg_file}")
+
+    cfg = WorkstationConfig.load(root=base, config_path=cfg_file)
+    if clean_id not in cfg.accounts:
+        raise ConfigError(f"Unknown account {clean_id!r}")
+
+    raw_text = cfg_file.read_text(encoding="utf-8")
+    table_name = f"accounts.{clean_id}"
+    updates: dict[str, str] = {}
+    if mode is not None:
+        updates["mode"] = json.dumps(mode, ensure_ascii=False)
+    if enabled is not None:
+        updates["enabled"] = "true" if enabled else "false"
+    if allow_insecure_http is not None:
+        updates["allow_insecure_http"] = "true" if allow_insecure_http else "false"
+
+    hdr_pat = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+    lines = raw_text.splitlines()
+    sec_idx: int | None = None
+    end_idx = len(lines)
+    for idx, line in enumerate(lines):
+        if m := hdr_pat.match(line):
+            if m.group(1).strip() == table_name:
+                sec_idx = idx
+            elif sec_idx is not None:
+                end_idx = idx
+                break
+    if sec_idx is None:
+        raise ConfigError(f"Missing [{table_name}] section in {cfg_file}")
+
+    replaced: set[str] = set()
+    new_sec: list[str] = []
+    for line in lines[sec_idx + 1 : end_idx]:
+        stripped = line.lstrip()
+        has_kv = bool(stripped and not stripped.startswith("#") and "=" in stripped)
+        key = stripped.partition("=")[0].strip() if has_kv else ""
+        if key in updates:
+            if key not in replaced:
+                new_sec.append(f"{key} = {updates[key]}")
+                replaced.add(key)
+            continue
+        new_sec.append(line)
+    missing = [f"{k} = {v}" for k, v in updates.items() if k not in replaced]
+    if missing:
+        insert_at = len(new_sec)
+        while insert_at > 0 and not new_sec[insert_at - 1].strip():
+            insert_at -= 1
+        new_sec[insert_at:insert_at] = missing
+    lines[sec_idx + 1 : end_idx] = new_sec
+    updated_text = "\n".join(lines).rstrip() + "\n"
+
+    # Validate before writing
+    parsed = tomllib.loads(updated_text)
+    if not isinstance(parsed.get("accounts"), dict) or clean_id not in parsed["accounts"]:
+        raise ConfigError("Updated workstation.toml failed validation")
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".workstation.toml.", dir=cfg_file.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(updated_text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, cfg_file)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    reloaded = WorkstationConfig.load(root=base, config_path=cfg_file).accounts[clean_id]
+    return {
+        "account": reloaded.id,
+        "mode": reloaded.mode,
+        "enabled": reloaded.enabled,
+        "allow_insecure_http": reloaded.allow_insecure_http,
+    }
