@@ -11,9 +11,9 @@ from workstation.config import AccountConfig, ConfigError, Credential, Workstati
 from workstation.http import JsonTransport, TransportError, UrllibTransport
 from workstation.providers.chat import run_chat
 from workstation.providers.code import run_code
-from workstation.providers.mail import run_mail
+from workstation.providers.mail import gmail_api_prefix, run_mail
 from workstation.providers.tracker import run_tracker
-from workstation.providers.wiki import NOTION_VERSION, run_wiki
+from workstation.providers.wiki import NOTION_VERSION, confluence_api_prefix, run_wiki
 from workstation.schema import WorkstationItem, WorkstationResponse
 
 PROVIDER_CATALOG: dict[str, tuple[str, ...]] = {
@@ -287,7 +287,7 @@ def _probe_account(acc: AccountConfig, cred: Credential, transport: JsonTranspor
         data = transport.request_json(acc, cred, "GET", f"/rest/api/{ver}/myself")
         return str(data.get("displayName") or data.get("emailAddress") or data.get("name") or "ok")
     if p in {"confluence_dc", "confluence_cloud"}:
-        prefix = "/wiki/rest/api" if p == "confluence_cloud" else "/rest/api"
+        prefix = confluence_api_prefix(acc)
         data = transport.request_json(acc, cred, "GET", f"{prefix}/user/current")
         return str(data.get("displayName") or data.get("username") or "ok")
     if p == "notion":
@@ -315,7 +315,8 @@ def _probe_account(acc: AccountConfig, cred: Credential, transport: JsonTranspor
         )
         return str(data.get("mail") or data.get("userPrincipalName") or data.get("displayName") or "ok")
     if p == "gmail":
-        data = transport.request_json(acc, cred, "GET", "/gmail/v1/users/me/profile")
+        prefix = gmail_api_prefix(acc)
+        data = transport.request_json(acc, cred, "GET", f"{prefix}/users/me/profile")
         return str(data.get("emailAddress") or "ok")
     if p == "imap":
         parsed = urllib.parse.urlsplit(acc.base_url)

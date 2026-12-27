@@ -15,6 +15,12 @@ from workstation.http import JsonTransport, TransportError, safe_numeric_id, saf
 from workstation.schema import WorkstationItem, clean_snippet
 
 
+def gmail_api_prefix(acc: AccountConfig) -> str:
+    """Return Gmail REST prefix without duplicating '/gmail/v1' when already present in base_url."""
+    base = acc.base_url.rstrip("/")
+    return "" if base.lower().endswith("/gmail/v1") else "/gmail/v1"
+
+
 def _safe_imap_query(raw: str) -> str:
     cleaned = "".join(ch for ch in raw if ord(ch) >= 32).strip()[:256]
     return cleaned.replace("\\", "\\\\").replace('"', '\\"')
@@ -200,11 +206,12 @@ def _create_mail_draft(
         msg["Subject"] = subject
         msg.set_content(body)
         raw_b64 = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+        prefix = gmail_api_prefix(acc)
         data = transport.request_json(
             acc,
             cred,
             "POST",
-            "/gmail/v1/users/me/drafts",
+            f"{prefix}/users/me/drafts",
             body={"message": {"raw": raw_b64}},
             required_mode="draft",
         )
@@ -273,10 +280,11 @@ def run_mail(
             data = transport.request_json(acc, cred, "GET", f"/me/messages/{safe_id}")
             return [_msgraph_item(acc, data)] if isinstance(data, dict) else []
     elif acc.provider == "gmail":
+        prefix = gmail_api_prefix(acc)
         if action in {"search", "unread"}:
             q = "is:unread" if action == "unread" else query
             listed = transport.request_json(
-                acc, cred, "GET", "/gmail/v1/users/me/messages", params={"q": q, "maxResults": str(limit)}
+                acc, cred, "GET", f"{prefix}/users/me/messages", params={"q": q, "maxResults": str(limit)}
             )
             items: list[WorkstationItem] = []
             for ref in (listed.get("messages") or [])[:limit]:
@@ -284,7 +292,7 @@ def run_mail(
                     continue
                 ref_id = safe_path_segment(str(ref["id"]), "Gmail message ID")
                 detail = transport.request_json(
-                    acc, cred, "GET", f"/gmail/v1/users/me/messages/{ref_id}", params={"format": "metadata"}
+                    acc, cred, "GET", f"{prefix}/users/me/messages/{ref_id}", params={"format": "metadata"}
                 )
                 if isinstance(detail, dict):
                     items.append(_gmail_item(acc, detail))
@@ -293,7 +301,7 @@ def run_mail(
             if not item_id:
                 raise ValueError("mail read requires --id <message_id>")
             safe_id = safe_path_segment(item_id, "Gmail message ID")
-            detail = transport.request_json(acc, cred, "GET", f"/gmail/v1/users/me/messages/{safe_id}")
+            detail = transport.request_json(acc, cred, "GET", f"{prefix}/users/me/messages/{safe_id}")
             return [_gmail_item(acc, detail)] if isinstance(detail, dict) else []
     elif acc.provider == "imap":
         return _run_imap(acc, cred, action, query, item_id, limit)

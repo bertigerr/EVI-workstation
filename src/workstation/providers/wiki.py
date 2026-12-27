@@ -15,8 +15,24 @@ def _escape_cql_string(raw: str) -> str:
     return raw.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
 
 
-def _confluence_prefix(acc: AccountConfig) -> str:
-    return "/wiki/rest/api" if acc.provider == "confluence_cloud" else "/rest/api"
+def confluence_api_prefix(acc: AccountConfig) -> str:
+    if acc.provider == "confluence_cloud":
+        base = acc.base_url.rstrip("/")
+        return "/rest/api" if base.lower().endswith("/wiki") else "/wiki/rest/api"
+    return "/rest/api"
+
+
+def _confluence_web_url(acc: AccountConfig, webui: str) -> str:
+    if not webui.startswith("/"):
+        return webui or acc.base_url
+    if acc.provider != "confluence_cloud":
+        return f"{acc.base_url}{webui}"
+    base = acc.base_url.rstrip("/")
+    has_wiki_base = base.lower().endswith("/wiki")
+    has_wiki_path = webui.lower().startswith("/wiki/")
+    if has_wiki_base:
+        return f"{base[:-5]}{webui}" if has_wiki_path else f"{base}{webui}"
+    return f"{base}{webui}" if has_wiki_path else f"{base}/wiki{webui}"
 
 
 def _confluence_item(acc: AccountConfig, row: dict[str, Any]) -> WorkstationItem:
@@ -27,7 +43,7 @@ def _confluence_item(acc: AccountConfig, row: dict[str, Any]) -> WorkstationItem
     space = str((content.get("space") or {}).get("key", ""))
     links = content.get("_links") or row.get("_links") or {}
     webui = str(links.get("webui", ""))
-    url = f"{acc.base_url}{webui}" if webui.startswith("/") else (webui or acc.base_url)
+    url = _confluence_web_url(acc, webui)
     body_html = str((((content.get("body") or {}).get("storage") or {}).get("value")) or row.get("excerpt") or "")
     version = content.get("version") or {}
     author = str((version.get("by") or {}).get("displayName", ""))
@@ -110,7 +126,7 @@ def run_wiki(
             )
         ]
     if acc.provider in {"confluence_dc", "confluence_cloud"}:
-        prefix = _confluence_prefix(acc)
+        prefix = confluence_api_prefix(acc)
         if action == "search":
             is_cql = bool(
                 re.search(

@@ -12,6 +12,40 @@ def _escape_jql_string(raw: str) -> str:
     return raw.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
 
 
+def _extract_adf_text(node: Any, *, max_chars: int = 4096) -> str:
+    """Flatten Jira Cloud Atlassian Document Format (ADF) JSON into bounded plain text."""
+    if isinstance(node, str):
+        return node
+    if not isinstance(node, dict):
+        return ""
+    parts: list[str] = []
+    used = 0
+    stack: list[tuple[Any, int]] = [(node, 0)]
+    while stack and used < max_chars:
+        cur, depth = stack.pop()
+        if depth > 24 or not isinstance(cur, dict):
+            continue
+        ntype = cur.get("type")
+        if ntype == "text":
+            txt = cur.get("text")
+            if isinstance(txt, str) and txt:
+                parts.append(txt)
+                used += len(txt)
+            continue
+        if ntype == "hardBreak":
+            parts.append("\n")
+            used += 1
+            continue
+        if ntype in {"paragraph", "heading", "listItem", "codeBlock", "blockquote"} and parts:
+            parts.append("\n")
+            used += 1
+        children = cur.get("content")
+        if isinstance(children, list):
+            for child in reversed(children):
+                stack.append((child, depth + 1))
+    return "".join(parts).strip()
+
+
 def _jira_item(acc: AccountConfig, issue: dict[str, Any]) -> WorkstationItem:
     key = str(issue.get("key", ""))
     fields = issue.get("fields") or {}
@@ -19,8 +53,7 @@ def _jira_item(acc: AccountConfig, issue: dict[str, Any]) -> WorkstationItem:
     priority = str((fields.get("priority") or {}).get("name", ""))
     assignee = str((fields.get("assignee") or {}).get("displayName", ""))
     updated = str(fields.get("updated", ""))
-    desc = fields.get("description")
-    desc_text = desc if isinstance(desc, str) else ""
+    desc_text = _extract_adf_text(fields.get("description"))
     badges = tuple(b for b in (status, priority) if b)
     return WorkstationItem(
         id=key,
@@ -40,12 +73,12 @@ def _jira_item(acc: AccountConfig, issue: dict[str, Any]) -> WorkstationItem:
 def _jira_search(
     acc: AccountConfig, cred: Credential, transport: JsonTransport, jql: str, limit: int
 ) -> list[WorkstationItem]:
-    api_ver = "3" if acc.provider == "jira_cloud" else "2"
+    path = "/rest/api/3/search/jql" if acc.provider == "jira_cloud" else "/rest/api/2/search"
     data = transport.request_json(
         acc,
         cred,
         "GET",
-        f"/rest/api/{api_ver}/search",
+        path,
         params={"jql": jql, "maxResults": str(limit), "fields": "summary,status,priority,assignee,updated,description"},
     )
     return [_jira_item(acc, row) for row in (data.get("issues") or []) if isinstance(row, dict)]
@@ -140,11 +173,13 @@ def run_tracker(
         ]
     if acc.provider in {"jira_dc", "jira_cloud"}:
         if action == "search":
-            jql = (
-                query
-                if any(tok in query for tok in ("=", "~", "ORDER BY"))
-                else f'text ~ "{_escape_jql_string(query)}"'
-            )
+            clean_q = query.strip()
+            if not clean_q:
+                jql = "updated >= -30d ORDER BY updated DESC"
+            elif any(tok in clean_q for tok in ("=", "~", "ORDER BY")):
+                jql = clean_q
+            else:
+                jql = f'text ~ "{_escape_jql_string(clean_q)}"'
             return _jira_search(acc, cred, transport, jql, limit)
         if action == "my-open":
             jql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"

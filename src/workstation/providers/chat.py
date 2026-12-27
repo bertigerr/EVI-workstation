@@ -146,6 +146,36 @@ def run_chat(
             matches = (data.get("messages") or {}).get("matches") or []
             return [_slack_message(acc, m) for m in matches if isinstance(m, dict)]
     elif acc.provider == "telegram":
+        if action == "channels":
+            data = transport.request_json(
+                acc, cred, "GET", f"/bot{cred.token}/getUpdates", params={"limit": str(max(limit, 20))}
+            )
+            seen_chats: set[str] = set()
+            channels: list[WorkstationItem] = []
+            for upd in data.get("result") or []:
+                msg = upd.get("message") or upd.get("channel_post") or {}
+                if not isinstance(msg, dict):
+                    continue
+                chat = msg.get("chat") or {}
+                cid = str(chat.get("id", ""))
+                if not cid or cid in seen_chats:
+                    continue
+                seen_chats.add(cid)
+                title = str(chat.get("title") or chat.get("username") or cid)
+                channels.append(
+                    WorkstationItem(
+                        id=cid,
+                        domain="chat",
+                        account=acc.id,
+                        provider=acc.provider,
+                        title=title,
+                        subtitle=str(chat.get("type", "")),
+                        ts=str(msg.get("date", "")),
+                    )
+                )
+                if len(channels) >= limit:
+                    break
+            return channels
         if action == "history":
             data = transport.request_json(
                 acc, cred, "GET", f"/bot{cred.token}/getUpdates", params={"limit": str(limit)}

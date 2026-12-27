@@ -770,3 +770,256 @@ def test_custom_provider_get_ping_and_mode_guard(tmp_path: Path) -> None:
     )
     assert code_w == 1 and write_resp.ok is False and "read_only" in (write_resp.error or "")
 
+
+def test_confluence_cloud_base_url_normalizes_optional_wiki_suffix(tmp_path: Path) -> None:
+    root = tmp_path / "ws_cloud"
+    creds = root / ".creds"
+    creds.mkdir(parents=True)
+    (root / "workstation.toml").write_text(
+        '[defaults]\ntimeout_sec = 10\n\n'
+        '[accounts.cloud_bare]\n'
+        'domain = "wiki"\n'
+        'provider = "confluence_cloud"\n'
+        'label = "Cloud Bare"\n'
+        'base_url = "https://team.atlassian.net"\n'
+        'auth_ref = "cloud_cred"\n'
+        'mode = "read_only"\n\n'
+        '[accounts.cloud_with_wiki]\n'
+        'domain = "wiki"\n'
+        'provider = "confluence_cloud"\n'
+        'label = "Cloud With Wiki"\n'
+        'base_url = "https://team.atlassian.net/wiki/"\n'
+        'auth_ref = "cloud_cred"\n'
+        'mode = "read_only"\n',
+        encoding="utf-8",
+    )
+    cred_path = creds / "cloud_cred.json"
+    cred_path.write_text(
+        json.dumps({"type": "basic", "username": "u@example.com", "password": "tok"}),
+        encoding="utf-8",
+    )
+    cred_path.chmod(0o600)
+
+    from workstation.http import build_url
+
+    seen_urls: list[str] = []
+
+    class RecordingTransport:
+        def request_json(
+            self,
+            account: Any,
+            cred: Any,
+            method: str,
+            path: str,
+            *,
+            params: dict[str, str] | None = None,
+            body: dict[str, Any] | None = None,
+            extra_headers: dict[str, str] | None = None,
+            allow_read_post: bool = False,
+            required_mode: str = "read_write",
+        ) -> Any:
+            url = build_url(account, path, params)
+            seen_urls.append(url)
+            if path.endswith("/user/current"):
+                return {"displayName": "Cloud User"}
+            if path.endswith("/search"):
+                return {
+                    "results": [
+                        {
+                            "content": {
+                                "id": "42",
+                                "title": "Onboarding",
+                                "space": {"key": "ENG"},
+                                "_links": {"webui": "/spaces/ENG/pages/42/Onboarding"},
+                            },
+                            "excerpt": "<p>Welcome</p>",
+                        }
+                    ]
+                }
+            return {
+                "id": "42",
+                "title": "Onboarding",
+                "space": {"key": "ENG"},
+                "_links": {"webui": "/wiki/spaces/ENG/pages/42/Onboarding"},
+                "body": {"storage": {"value": "<p>Full page</p>"}},
+            }
+
+    tx = RecordingTransport()
+    for acc_id in ("cloud_bare", "cloud_with_wiki"):
+        seen_urls.clear()
+        code_p, ping_resp = run_cli(["--root", str(root), "workstation", "ping", "--account", acc_id], transport=tx)
+        assert code_p == 0 and ping_resp.ok is True and ping_resp.items[0].author == "Cloud User"
+        assert seen_urls[-1] == "https://team.atlassian.net/wiki/rest/api/user/current"
+
+        code_s, search_resp = run_cli(
+            ["--root", str(root), "wiki", "search", "--account", acc_id, "--query", "Onboarding"],
+            transport=tx,
+        )
+        assert code_s == 0 and search_resp.ok is True
+        assert seen_urls[-1].startswith("https://team.atlassian.net/wiki/rest/api/search?")
+        assert search_resp.items[0].url == "https://team.atlassian.net/wiki/spaces/ENG/pages/42/Onboarding"
+
+        code_g, get_resp = run_cli(
+            ["--root", str(root), "wiki", "get", "--account", acc_id, "--id", "42"],
+            transport=tx,
+        )
+        assert code_g == 0 and get_resp.ok is True
+        assert seen_urls[-1].startswith("https://team.atlassian.net/wiki/rest/api/content/42?")
+        assert get_resp.items[0].url == "https://team.atlassian.net/wiki/spaces/ENG/pages/42/Onboarding"
+
+
+def test_gmail_base_url_normalizes_optional_gmail_v1_suffix(tmp_path: Path) -> None:
+    root = tmp_path / "ws_gmail"
+    creds = root / ".creds"
+    creds.mkdir(parents=True)
+    (root / "workstation.toml").write_text(
+        '[defaults]\ntimeout_sec = 10\n\n'
+        '[accounts.gmail_bare]\n'
+        'domain = "mail"\n'
+        'provider = "gmail"\n'
+        'base_url = "https://gmail.googleapis.com"\n'
+        'auth_ref = "g_cred"\n'
+        'mode = "draft"\n\n'
+        '[accounts.gmail_with_v1]\n'
+        'domain = "mail"\n'
+        'provider = "gmail"\n'
+        'base_url = "https://gmail.googleapis.com/gmail/v1/"\n'
+        'auth_ref = "g_cred"\n'
+        'mode = "draft"\n',
+        encoding="utf-8",
+    )
+    cred_path = creds / "g_cred.json"
+    cred_path.write_text(json.dumps({"type": "bearer", "token": "ya29.test-token"}), encoding="utf-8")
+    cred_path.chmod(0o600)
+
+    from workstation.http import build_url
+
+    seen_urls: list[str] = []
+
+    class RecordingTransport:
+        def request_json(
+            self,
+            account: Any,
+            cred: Any,
+            method: str,
+            path: str,
+            *,
+            params: dict[str, str] | None = None,
+            body: dict[str, Any] | None = None,
+            extra_headers: dict[str, str] | None = None,
+            allow_read_post: bool = False,
+            required_mode: str = "read_write",
+        ) -> Any:
+            seen_urls.append(build_url(account, path, params))
+            if path.endswith("/profile"):
+                return {"emailAddress": "pilot@example.com"}
+            if path.endswith("/messages"):
+                return {"messages": [{"id": "m1"}]}
+            if path.endswith("/messages/m1"):
+                return {
+                    "id": "m1",
+                    "snippet": "Quarterly update",
+                    "payload": {"headers": [{"name": "Subject", "value": "Q4"}, {"name": "From", "value": "a@b.com"}]},
+                }
+            if path.endswith("/drafts"):
+                return {"id": "d1"}
+            return {}
+
+    tx = RecordingTransport()
+    for acc_id in ("gmail_bare", "gmail_with_v1"):
+        seen_urls.clear()
+        code_p, ping_resp = run_cli(["--root", str(root), "workstation", "ping", "--account", acc_id], transport=tx)
+        assert code_p == 0 and ping_resp.ok is True and ping_resp.items[0].author == "pilot@example.com"
+        assert seen_urls[-1] == "https://gmail.googleapis.com/gmail/v1/users/me/profile"
+
+        code_u, unread_resp = run_cli(["--root", str(root), "mail", "unread", "--account", acc_id], transport=tx)
+        assert code_u == 0 and unread_resp.ok is True and unread_resp.items[0].title == "Q4"
+        assert any(u.startswith("https://gmail.googleapis.com/gmail/v1/users/me/messages?") for u in seen_urls)
+        assert not any("/gmail/v1/gmail/v1/" in u for u in seen_urls)
+
+        code_d, draft_resp = run_cli(
+            ["--root", str(root), "mail", "draft", "--account", acc_id, "--to", "x@y.com", "--subject", "Hi"],
+            transport=tx,
+        )
+        assert code_d == 0 and draft_resp.ok is True
+        assert seen_urls[-1] == "https://gmail.googleapis.com/gmail/v1/users/me/drafts"
+
+
+def test_jira_cloud_search_jql_adf_description_and_telegram_channels(tmp_path: Path) -> None:
+    root = tmp_path / "ws_jira_tg"
+    creds = root / ".creds"
+    creds.mkdir(parents=True)
+    (root / "workstation.toml").write_text(
+        '[defaults]\ntimeout_sec = 10\n\n'
+        '[accounts.cloud_jira]\n'
+        'domain = "tracker"\n'
+        'provider = "jira_cloud"\n'
+        'base_url = "https://team.atlassian.net"\n'
+        'auth_ref = "j_cred"\n'
+        'mode = "read_only"\n\n'
+        '[accounts.tg_bot]\n'
+        'domain = "chat"\n'
+        'provider = "telegram"\n'
+        'base_url = "https://api.telegram.org"\n'
+        'auth_ref = "tg_cred"\n'
+        'mode = "read_only"\n',
+        encoding="utf-8",
+    )
+    (creds / "j_cred.json").write_text(
+        json.dumps({"type": "basic", "username": "u@example.com", "password": "tok"}), encoding="utf-8"
+    )
+    (creds / "j_cred.json").chmod(0o600)
+    (creds / "tg_cred.json").write_text(json.dumps({"type": "bearer", "token": "123:ABC"}), encoding="utf-8")
+    (creds / "tg_cred.json").chmod(0o600)
+
+    adf_doc = {
+        "type": "doc",
+        "version": 1,
+        "content": [
+            {
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": "Fix OAuth redirect"},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "Verify TLS bundle"},
+                ],
+            }
+        ],
+    }
+    tx = FakeTransport(
+        {
+            ("cloud_jira", "GET", "/rest/api/3/search/jql"): {
+                "isLast": True,
+                "issues": [
+                    {
+                        "key": "ENG-99",
+                        "fields": {
+                            "summary": "Cloud OAuth fix",
+                            "status": {"name": "Open"},
+                            "description": adf_doc,
+                        },
+                    }
+                ],
+            },
+            ("tg_bot", "GET", "/bot123:ABC/getUpdates"): {
+                "ok": True,
+                "result": [
+                    {"update_id": 1, "message": {"chat": {"id": 100, "title": "Ops", "type": "group"}, "date": 10}},
+                    {"update_id": 2, "message": {"chat": {"id": 100, "title": "Ops", "type": "group"}, "date": 11}},
+                    {"update_id": 3, "channel_post": {"chat": {"id": 200, "username": "alerts", "type": "channel"}}},
+                ],
+            },
+        }
+    )
+
+    code_j, jira_resp = run_cli(["--root", str(root), "tracker", "search", "--account", "cloud_jira"], transport=tx)
+    assert code_j == 0 and jira_resp.ok is True
+    assert len(jira_resp.items) == 1
+    assert "Fix OAuth redirect" in jira_resp.items[0].snippet
+    assert "Verify TLS bundle" in jira_resp.items[0].snippet
+
+    code_t, tg_resp = run_cli(["--root", str(root), "chat", "channels", "--account", "tg_bot"], transport=tx)
+    assert code_t == 0 and tg_resp.ok is True
+    assert [item.id for item in tg_resp.items] == ["100", "200"]
+    assert [item.title for item in tg_resp.items] == ["Ops", "alerts"]
+
