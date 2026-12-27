@@ -1023,3 +1023,24 @@ def test_jira_cloud_search_jql_adf_description_and_telegram_channels(tmp_path: P
     assert [item.id for item in tg_resp.items] == ["100", "200"]
     assert [item.title for item in tg_resp.items] == ["Ops", "alerts"]
 
+
+
+def test_ping_never_contacts_paused_accounts(tmp_path: Path) -> None:
+    root = _seed_workspace(tmp_path)
+    prefix = ["--root", str(root), "workstation"]
+    assert run_cli([*prefix, "set-mode", "--account", "corp_jira", "--enabled", "false"])[0] == 0
+    tx = FakeTransport({("corp_jira", "GET", "/rest/api/2/myself"): {"displayName": "Alice"}})
+    code, response = run_cli([*prefix, "ping", "--account", "corp_jira"], transport=tx)
+    assert code == 1 and "disabled" in (response.error or "")
+    assert not tx.calls
+    for args in ([], ["--account", "all"]):
+        _, response = run_cli([*prefix, "ping", *args], transport=tx)
+        assert response.meta["total"] == 6
+        assert all(item.id != "corp_jira" for item in response.items)
+        assert not any(call[0] == "corp_jira" for call in tx.calls)
+
+    for name in WorkstationConfig.load(root=root).accounts:
+        assert run_cli([*prefix, "set-mode", "--account", name, "--enabled", "false"])[0] == 0
+    tx.calls.clear()
+    code, response = run_cli([*prefix, "ping"], transport=tx)
+    assert code == 1 and not tx.calls and response.meta["total"] == 0

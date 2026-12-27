@@ -345,7 +345,7 @@ def _probe_account(acc: AccountConfig, cred: Credential, transport: JsonTranspor
 def workstation_ping(
     cfg: WorkstationConfig, *, account: str | None = None, transport: JsonTransport | None = None
 ) -> WorkstationResponse:
-    """Live read-only connectivity and auth check across one or all configured accounts."""
+    """Live read-only connectivity and auth check across one or all enabled accounts."""
     tx: JsonTransport = transport or UrllibTransport()
     if account and account != "all":
         acc = cfg.accounts.get(account)
@@ -353,9 +353,18 @@ def workstation_ping(
             return WorkstationResponse(
                 ok=False, domain="workstation", action="ping", account=account, error=f"Unknown account {account!r}"
             )
+        if not acc.enabled:
+            return WorkstationResponse(
+                ok=False, domain="workstation", action="ping", account=account, error=f"Account {account!r} is disabled"
+            )
         targets = [acc]
     else:
-        targets = list(cfg.accounts.values())
+        targets = [acc for acc in cfg.accounts.values() if acc.enabled]
+        if not targets:
+            return WorkstationResponse(
+                ok=False, domain="workstation", action="ping", account="all",
+                error="No enabled accounts to test", meta={"healthy": 0, "failed": 0, "total": 0},
+            )
 
     items: list[WorkstationItem] = []
     healthy = 0
