@@ -282,41 +282,51 @@ def _classify_ping_error(exc: Exception) -> str:
 def _probe_account(acc: AccountConfig, cred: Credential, transport: JsonTransport) -> str:
     """Execute a lightweight read-only identity/health check and return a safe identity string."""
     p = acc.provider
+
+    def get(
+        path: str, *, params: dict[str, str] | None = None, extra_headers: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        reply = transport.request_json(acc, cred, "GET", path, params=params, extra_headers=extra_headers)
+        if not isinstance(reply, dict) or not reply:
+            raise TransportError("Invalid identity response")
+        # These APIs return their own structured authentication errors below.
+        if p not in {"slack", "telegram"} and (reply.get("ok") is False or reply.get("error") or reply.get("errors")):
+            raise TransportError("Provider rejected identity check")
+        return reply
+
     if p in {"jira_dc", "jira_cloud"}:
         ver = "3" if p == "jira_cloud" else "2"
-        data = transport.request_json(acc, cred, "GET", f"/rest/api/{ver}/myself")
+        data = get(f"/rest/api/{ver}/myself")
         return str(data.get("displayName") or data.get("emailAddress") or data.get("name") or "ok")
     if p in {"confluence_dc", "confluence_cloud"}:
         prefix = confluence_api_prefix(acc)
-        data = transport.request_json(acc, cred, "GET", f"{prefix}/user/current")
+        data = get(f"{prefix}/user/current")
         return str(data.get("displayName") or data.get("username") or "ok")
     if p == "notion":
-        data = transport.request_json(
-            acc, cred, "GET", "/v1/users/me", extra_headers={"Notion-Version": NOTION_VERSION}
-        )
+        data = get("/v1/users/me", extra_headers={"Notion-Version": NOTION_VERSION})
         return str(data.get("name") or data.get("id") or "ok")
     if p == "rocketchat":
-        data = transport.request_json(acc, cred, "GET", "/api/v1/me")
+        data = get("/api/v1/me")
         return str(data.get("username") or data.get("name") or "ok")
     if p == "slack":
-        data = transport.request_json(acc, cred, "GET", "/auth.test")
-        if data.get("ok") is False:
+        data = get("/auth.test")
+        if data.get("ok") is not True:
             raise TransportError(f"Slack auth.test failed: {data.get('error', 'unknown')}")
         return str(data.get("user") or data.get("team") or "ok")
     if p == "telegram":
-        data = transport.request_json(acc, cred, "GET", f"/bot{cred.token}/getMe")
-        if data.get("ok") is False:
+        data = get(f"/bot{cred.token}/getMe")
+        if data.get("ok") is not True:
             raise TransportError(f"Telegram getMe failed: {data.get('description', 'unknown')}")
-        res = data.get("result") or {}
+        res = data.get("result")
+        if not isinstance(res, dict) or not res:
+            raise TransportError("Invalid Telegram identity response")
         return str(res.get("username") or res.get("first_name") or "ok")
     if p == "msgraph":
-        data = transport.request_json(
-            acc, cred, "GET", "/me", params={"$select": "displayName,mail,userPrincipalName"}
-        )
+        data = get("/me", params={"$select": "displayName,mail,userPrincipalName"})
         return str(data.get("mail") or data.get("userPrincipalName") or data.get("displayName") or "ok")
     if p == "gmail":
         prefix = gmail_api_prefix(acc)
-        data = transport.request_json(acc, cred, "GET", f"{prefix}/users/me/profile")
+        data = get(f"{prefix}/users/me/profile")
         return str(data.get("emailAddress") or "ok")
     if p == "imap":
         parsed = urllib.parse.urlsplit(acc.base_url)
@@ -328,15 +338,17 @@ def _probe_account(acc: AccountConfig, cred: Credential, transport: JsonTranspor
             conn.noop()
         return cred.username
     if p in {"gitlab", "gitlab_issues"}:
-        data = transport.request_json(acc, cred, "GET", "/api/v4/user")
+        data = get("/api/v4/user")
         return str(data.get("username") or data.get("name") or "ok")
     if p in {"github", "github_issues"}:
-        data = transport.request_json(acc, cred, "GET", "/user")
+        data = get("/user")
         return str(data.get("login") or data.get("name") or "ok")
     if p == "custom":
         health_path = _safe_custom_path(str(acc.extra.get("health_path", "")))
         data = transport.request_json(acc, cred, "GET", health_path)
         if isinstance(data, dict):
+            if data.get("ok") is False:
+                raise TransportError("Provider rejected health check")
             return str(data.get("user") or data.get("name") or data.get("status") or "ok")
         return "ok"
     raise ValueError(f"Unsupported provider for ping: {p!r}")

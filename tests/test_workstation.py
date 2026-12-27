@@ -757,6 +757,9 @@ def test_custom_provider_get_ping_and_mode_guard(tmp_path: Path) -> None:
     )
     code_p, ping_resp = run_cli(["--root", str(root), "workstation", "ping", "--account", "custom_forge"], transport=tx)
     assert code_p == 0 and ping_resp.ok is True and ping_resp.items[0].author == "healthy"
+    tx.responses[("custom_forge", "GET", "")] = {"ok": False}
+    code_p, ping_resp = run_cli(["--root", str(root), "workstation", "ping", "--account", "custom_forge"], transport=tx)
+    assert code_p == 1 and not ping_resp.ok
 
     code_g, get_resp = run_cli(
         ["--root", str(root), "code", "get", "--account", "custom_forge", "--id", "/repos"], transport=tx
@@ -1044,3 +1047,13 @@ def test_ping_never_contacts_paused_accounts(tmp_path: Path) -> None:
     tx.calls.clear()
     code, response = run_cli([*prefix, "ping"], transport=tx)
     assert code == 1 and not tx.calls and response.meta["total"] == 0
+
+
+@pytest.mark.parametrize("reply", [[], {}, {"ok": False}, {"error": "unavailable"}])
+def test_ping_requires_a_valid_identity_response(tmp_path: Path, reply: object) -> None:
+    root = _seed_workspace(tmp_path)
+    tx = FakeTransport({("corp_jira", "GET", "/rest/api/2/myself"): reply})
+    code, response = run_cli(["--root", str(root), "workstation", "ping", "--account", "corp_jira"], transport=tx)
+    assert code == 1 and not response.ok
+    assert response.items[0].extra["ok"] is False
+    assert response.meta == {"healthy": 0, "failed": 1, "total": 1}
