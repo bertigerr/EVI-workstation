@@ -136,7 +136,8 @@ def _dispatch_one(
         )
     if acc.domain == "wiki":
         return run_wiki(
-            acc, cred, transport, action, query=query, item_id=item_id, title=title, body=body, limit=limit, offset=offset
+            acc, cred, transport, action, query=query, item_id=item_id, title=title, body=body,
+            limit=limit, offset=offset,
         )
     if acc.domain == "chat":
         return run_chat(
