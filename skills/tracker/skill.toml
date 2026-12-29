@@ -1,6 +1,6 @@
 [skill]
 title = "Issue Tracker"
-summary = "Query Jira, GitLab Issues, and GitHub Issues or prepare draft comments."
+summary = "Read issues, Jira comments, links and custom fields; search GitLab/GitHub Issues or preview drafts."
 kind = "connector"
 mode = "draft"
 card_schema = "evi.workstation.v1"
@@ -10,14 +10,14 @@ name = "action"
 type = "enum"
 required = true
 default = "my-open"
-choices = ["search", "my-open", "get", "draft-comment"]
+choices = ["search", "my-open", "get", "comments", "links", "fields", "draft-comment"]
 description = "Tracker operation"
 
 [[args]]
 name = "query"
 flag = "--query"
 type = "string"
-description = "JQL or search text (for search)"
+description = "JQL or text for search; optional numeric comment ID for comments or customfield_N for fields"
 
 [[args]]
 name = "id"
@@ -43,4 +43,11 @@ name = "limit"
 flag = "--limit"
 type = "integer"
 default = "20"
-description = "Maximum items returned"
+description = "Maximum issues or detail records"
+
+[[args]]
+name = "offset"
+flag = "--offset"
+type = "integer"
+default = "0"
+description = "Jira next_offset: records for comments/links/fields, characters with an exact detail ID"
