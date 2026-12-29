@@ -5,24 +5,15 @@ from typing import Any
 
 from workstation.config import AccountConfig, Credential
 from workstation.http import JsonTransport, TransportError
+from workstation.providers._rocketchat import RocketChat
+from workstation.providers._telegram_export import load_export, run_export
 from workstation.schema import WorkstationItem, clean_snippet
 
 
-def _rc_message(acc: AccountConfig, msg: dict[str, Any]) -> WorkstationItem:
-    user = str((msg.get("u") or {}).get("username", ""))
-    rid = str(msg.get("rid", ""))
-    return WorkstationItem(
-        id=str(msg.get("_id", "")),
-        domain="chat",
-        account=acc.id,
-        provider=acc.provider,
-        title=f"@{user}" if user else "message",
-        subtitle=f"room:{rid}" if rid else "",
-        author=user,
-        ts=str(msg.get("ts", "")),
-        url=f"{acc.base_url}/channel/{rid}" if rid else acc.base_url,
-        snippet=clean_snippet(str(msg.get("msg", "")), acc.max_snippet_chars),
-    )
+def probe_telegram(acc: AccountConfig, cred: Credential) -> str:
+    """Check that the configured Desktop export is readable without returning personal data."""
+    load_export(acc, cred)
+    return "Telegram Desktop JSON export"
 
 
 def _slack_message(acc: AccountConfig, msg: dict[str, Any], channel: str = "") -> WorkstationItem:
@@ -51,9 +42,13 @@ def run_chat(
     *,
     channel: str = "",
     query: str = "",
+    item_id: str = "",
     body: str = "",
     limit: int = 20,
 ) -> list[WorkstationItem]:
+    limit = max(1, min(limit, 100))
+    if acc.provider == "telegram_export":
+        return run_export(acc, cred, action, channel, query, limit)
     if action == "draft":
         acc.require_mode("draft")
         if not channel or not body:
@@ -73,42 +68,7 @@ def run_chat(
             )
         ]
     if acc.provider == "rocketchat":
-        if action == "channels":
-            data = transport.request_json(
-                acc, cred, "GET", "/api/v1/channels.list.joined", params={"count": str(limit)}
-            )
-            return [
-                WorkstationItem(
-                    id=str(c.get("_id", "")),
-                    domain="chat",
-                    account=acc.id,
-                    provider=acc.provider,
-                    title=f"#{c.get('name', '')}",
-                    subtitle=str(c.get("topic", "")),
-                    ts=str(c.get("_updatedAt", "")),
-                    url=f"{acc.base_url}/channel/{c.get('name', '')}",
-                )
-                for c in (data.get("channels") or [])
-                if isinstance(c, dict)
-            ]
-        if action == "history":
-            if not channel:
-                raise ValueError("chat history requires --channel <room_id>")
-            data = transport.request_json(
-                acc, cred, "GET", "/api/v1/channels.history", params={"roomId": channel, "count": str(limit)}
-            )
-            return [_rc_message(acc, m) for m in (data.get("messages") or []) if isinstance(m, dict)]
-        if action == "search":
-            if not channel or not query:
-                raise ValueError("rocketchat search requires --channel <room_id> and --query <text>")
-            data = transport.request_json(
-                acc,
-                cred,
-                "GET",
-                "/api/v1/chat.search",
-                params={"roomId": channel, "searchText": query, "count": str(limit)},
-            )
-            return [_rc_message(acc, m) for m in (data.get("messages") or []) if isinstance(m, dict)]
+        return RocketChat(acc, cred, transport).run(action, channel, query, item_id, limit)
     elif acc.provider == "slack":
         if action == "channels":
             data = transport.request_json(acc, cred, "GET", "/conversations.list", params={"limit": str(limit)})
