@@ -6,7 +6,35 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+from workstation.http import TransportError
 from workstation.schema import WorkstationItem
+
+
+def response_object(value: Any, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise TransportError(f"Invalid {label} response")
+    return value
+
+
+def response_rows(data: Any, field: str) -> list[dict[str, Any]]:
+    rows = response_object(data, field).get(field)
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise TransportError(f"Invalid {field} results")
+    return rows
+
+
+def page_has_more(
+    data: dict[str, Any], offset: int, count: int, *, start_key: str, total_key: str,
+    has_next: bool = False, preview: bool,
+) -> bool:
+    start = data.get(start_key, offset)
+    total = data.get(total_key, 0)
+    if type(start) is not int or start < 0 or start != offset or type(total) is not int or total < 0:
+        raise TransportError("Invalid pagination metadata")
+    more = has_next or offset + count < total
+    if more and not count and not preview:
+        raise TransportError("Empty page with more results advertised")
+    return more
 
 
 def _size(value: object) -> int:

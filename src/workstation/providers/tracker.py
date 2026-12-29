@@ -8,8 +8,15 @@ from dataclasses import replace
 from typing import Any
 
 from workstation.config import AccountConfig, Credential
-from workstation.http import JsonTransport, safe_numeric_id, safe_path_segment, safe_repo_slug
-from workstation.providers._atlassian import detail_budget, record_page, text_page
+from workstation.http import JsonTransport, TransportError, safe_numeric_id, safe_path_segment, safe_repo_slug
+from workstation.providers._atlassian import (
+    detail_budget,
+    page_has_more,
+    record_page,
+    response_object,
+    response_rows,
+    text_page,
+)
 from workstation.schema import WorkstationItem, clean_snippet
 
 
@@ -31,8 +38,10 @@ def _extract_adf_text(node: Any, *, max_chars: int | None = None) -> str:
         if depth > 24 or not isinstance(cur, dict):
             continue
         ntype = cur.get("type")
+        if not isinstance(ntype, str):
+            raise TransportError("Invalid Jira document node")
         if ntype in {"text", "mention", "emoji", "inlineCard"}:
-            attrs = cur.get("attrs") or {}
+            attrs = response_object(cur.get("attrs") or {}, "Jira document attributes")
             txt = cur.get("text") or attrs.get("text") or attrs.get("shortName") or attrs.get("url")
             if isinstance(txt, str) and txt:
                 parts.append(txt)
@@ -53,11 +62,13 @@ def _extract_adf_text(node: Any, *, max_chars: int | None = None) -> str:
 
 
 def _jira_item(acc: AccountConfig, issue: dict[str, Any]) -> WorkstationItem:
-    key = str(issue.get("key", ""))
-    fields = issue.get("fields") or {}
-    status = str((fields.get("status") or {}).get("name", ""))
-    priority = str((fields.get("priority") or {}).get("name", ""))
-    assignee = str((fields.get("assignee") or {}).get("displayName", ""))
+    key = response_object(issue, "Jira issue").get("key")
+    if not isinstance(key, str) or not key:
+        raise TransportError("Missing Jira issue key")
+    fields = response_object(issue.get("fields", {}), "Jira fields")
+    status = str(response_object(fields.get("status") or {}, "Jira status").get("name", ""))
+    priority = str(response_object(fields.get("priority") or {}, "Jira priority").get("name", ""))
+    assignee = str(response_object(fields.get("assignee") or {}, "Jira assignee").get("displayName", ""))
     updated = str(fields.get("updated", ""))
     desc_text = _extract_adf_text(fields.get("description"), max_chars=acc.max_snippet_chars + 1)
     badges = tuple(b for b in (status, priority) if b)
@@ -87,11 +98,13 @@ def _jira_search(
         path,
         params={"jql": jql, "maxResults": str(limit), "fields": "summary,status,priority,assignee,updated,description"},
     )
-    return [_jira_item(acc, row) for row in (data.get("issues") or []) if isinstance(row, dict)]
+    return [_jira_item(acc, row) for row in response_rows(data, "issues")]
 
 
 def _comment(row: dict[str, Any]) -> dict[str, Any]:
-    author = row.get("author") or {}
+    if not response_object(row, "Jira comment").get("id"):
+        raise TransportError("Missing Jira comment ID")
+    author = response_object(row.get("author") or {}, "Jira comment author")
     return {
         "id": str(row.get("id", "")), "author": author.get("displayName") or author.get("name", ""),
         "created": row.get("created", ""), "updated": row.get("updated", ""),
@@ -100,23 +113,24 @@ def _comment(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _issue_links(acc: AccountConfig, fields: dict[str, Any], offset: int) -> Iterator[dict[str, Any]]:
-    links = fields.get("issuelinks") or []
+    links = response_rows(fields, "issuelinks") if "issuelinks" in fields else []
     for index in range(offset, len(links)):
         link = links[index]
         direction = "inward" if link.get("inwardIssue") else "outward"
-        issue = link.get(direction + "Issue") or {}
-        relation = link.get("type") or {}
-        details = issue.get("fields") or {}
+        issue = response_object(link.get(direction + "Issue"), "linked Jira issue")
+        relation = response_object(link.get("type") or {}, "Jira link type")
+        details = response_object(issue.get("fields") or {}, "linked Jira fields")
+        status = response_object(details.get("status") or {}, "linked Jira status")
         key = str(issue.get("key", ""))
         yield {
             "key": key, "direction": direction, "relation": relation.get(direction) or relation.get("name", ""),
-            "summary": details.get("summary", ""), "status": (details.get("status") or {}).get("name", ""),
+            "summary": details.get("summary", ""), "status": status.get("name", ""),
             "url": f"{acc.base_url}/browse/{safe_path_segment(key, 'linked Jira key')}" if key else "",
         }
 
 
 def _custom_fields(issue: dict[str, Any], offset: int) -> Iterator[dict[str, Any]]:
-    names = issue.get("names") or {}
+    names = response_object(issue.get("names") or {}, "Jira field names")
     fields = issue.get("fields") or {}
     keys = sorted(k for k, v in fields.items() if re.fullmatch(r"customfield_[0-9]+", k) and v is not None)
     for index in range(offset, len(keys)):
@@ -130,9 +144,15 @@ def _custom_fields(issue: dict[str, Any], offset: int) -> Iterator[dict[str, Any
 def _comment_page(
     data: dict[str, Any], offset: int, limit: int, budget: int, *, preview: bool = False,
 ) -> tuple[list[dict[str, Any]], int | None]:
-    comments = data.get("comments") or []
-    more = offset + len(comments) < data.get("total", 0)
-    return record_page((_comment(row) for row in comments), offset, limit, budget, more=more, preview=preview)
+    comments = response_rows(data, "comments")
+    more = page_has_more(data, offset, len(comments), start_key="startAt", total_key="total", preview=preview)
+    page, next_offset = record_page(
+        (_comment(row) for row in comments), offset, limit, budget, more=more, preview=preview,
+    )
+    # Embedded previews can omit older comments or contain only a total.
+    if preview and (offset or (not comments and more)):
+        next_offset = 0
+    return page, next_offset
 
 
 def _jira_get(
@@ -182,7 +202,7 @@ def _jira_get(
         return replace(item, extra={"fields": values, "offset": offset, "next_offset": next_offset})
 
     room = budget // 3
-    embedded = fields.get("comment") or {}
+    embedded = response_object(fields.get("comment") or {"comments": []}, "Jira comments")
     comments, more_comments = _comment_page(embedded, embedded.get("startAt", 0), limit, room, preview=True)
     links, more_links = record_page(_issue_links(acc, fields, 0), 0, limit, room, preview=True)
     values, more_fields = record_page(_custom_fields(issue, 0), 0, limit, room, preview=True)

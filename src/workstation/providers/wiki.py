@@ -9,7 +9,14 @@ from urllib.parse import quote, quote_plus, urlsplit
 
 from workstation.config import AccountConfig, Credential
 from workstation.http import JsonTransport, safe_path_segment
-from workstation.providers._atlassian import detail_budget, record_page, text_page
+from workstation.providers._atlassian import (
+    detail_budget,
+    page_has_more,
+    record_page,
+    response_object,
+    response_rows,
+    text_page,
+)
 from workstation.schema import WorkstationItem, clean_snippet
 
 NOTION_VERSION = "2022-06-28"
@@ -137,17 +144,18 @@ class _StorageReader(HTMLParser):
 
 def _attachment(acc: AccountConfig, page_id: str, row: dict[str, Any]) -> dict[str, Any]:
     title = str(row.get("title") or "")
-    download = str((row.get("_links") or {}).get("download") or "")
+    download = str(response_object(row.get("_links") or {}, "attachment links").get("download") or "")
     # Never relay signed query strings or use a response URL as a transport target.
     if download.startswith(acc.base_url.rstrip("/") + "/"):
         download = download[len(acc.base_url.rstrip("/")):]
     if not download.startswith("/") or download.startswith("//") or "\\" in download:
         download = f"/download/attachments/{page_id}/{quote(title, safe='')}"
     path = quote(download.split("?", 1)[0].split("#", 1)[0], safe="/%")
-    ext = row.get("extensions") or {}
+    ext = response_object(row.get("extensions") or {}, "attachment extensions")
+    metadata = response_object(row.get("metadata") or {}, "attachment metadata")
     return {
         "id": str(row.get("id", "")), "title": title,
-        "media_type": ext.get("mediaType") or (row.get("metadata") or {}).get("mediaType", ""),
+        "media_type": ext.get("mediaType") or metadata.get("mediaType", ""),
         "size_bytes": ext.get("fileSize"), "url": _confluence_web_url(acc, path),
     }
 
@@ -156,10 +164,16 @@ def _attachments(
     acc: AccountConfig, page_id: str, data: dict[str, Any], offset: int, limit: int, budget: int,
     *, preview: bool = False,
 ) -> tuple[list[dict[str, Any]], int | None]:
-    rows = data.get("results") or []
-    more = bool((data.get("_links") or {}).get("next")) or offset + len(rows) < data.get("totalSize", 0)
+    rows = response_rows(data, "results")
+    links = response_object(data.get("_links") or {}, "attachment page links")
+    more = page_has_more(
+        data, offset, len(rows), start_key="start", total_key="totalSize", has_next=bool(links.get("next")),
+        preview=preview,
+    )
+    if not rows and more:
+        return [], offset
     return record_page(
-        (_attachment(acc, page_id, row) for row in rows if isinstance(row, dict)),
+        (_attachment(acc, page_id, row) for row in rows),
         offset, limit, budget, more=more, preview=preview,
     )
 
@@ -169,14 +183,16 @@ def _confluence_item(acc: AccountConfig, row: dict[str, Any], *, preview: str | 
     content: dict[str, Any] = raw_content if isinstance(raw_content, dict) else row
     page_id = str(content.get("id", ""))
     title = str(content.get("title", row.get("title", page_id)))
-    space = str((content.get("space") or {}).get("key", ""))
-    links = content.get("_links") or row.get("_links") or {}
+    space = str(response_object(content.get("space") or {}, "Confluence space").get("key", ""))
+    links = response_object(content.get("_links") or row.get("_links") or {}, "Confluence links")
     webui = str(links.get("webui", ""))
     url = _confluence_web_url(acc, webui)
     if preview is None:
-        preview = str(((content.get("body") or {}).get("storage") or {}).get("value") or row.get("excerpt") or "")
-    version = content.get("version") or {}
-    author = str((version.get("by") or {}).get("displayName", ""))
+        body = response_object(content.get("body") or {}, "Confluence body")
+        storage = response_object(body.get("storage") or {}, "Confluence storage")
+        preview = str(storage.get("value") or row.get("excerpt") or "")
+    version = response_object(content.get("version") or {}, "Confluence version")
+    author = str(response_object(version.get("by") or {}, "Confluence author").get("displayName", ""))
     ts = str(version.get("when", row.get("lastModified", "")))
     return WorkstationItem(
         id=page_id,
@@ -216,7 +232,8 @@ def _confluence_read(
     if action == "get" and not offset:
         expand += ",children.attachment"
     data = transport.request_json(acc, cred, "GET", path, params={"expand": expand})
-    storage = ((data.get("body") or {}).get("storage") or {}).get("value")
+    body = response_object(response_object(data, "Confluence page").get("body") or {}, "Confluence body")
+    storage = response_object(body.get("storage") or {}, "Confluence storage").get("value")
     if not isinstance(storage, str):
         raise ValueError("Confluence page has no readable storage body")
     if action == "storage":
@@ -230,7 +247,7 @@ def _confluence_read(
     extra: dict[str, Any] = {
         "format": "storage" if action == "storage" else "text", "version": (data.get("version") or {}).get("number"),
     }
-    attachments = (data.get("children") or {}).get("attachment")
+    attachments = response_object(data.get("children") or {}, "Confluence children").get("attachment")
     if isinstance(attachments, dict) and "results" in attachments:
         room = budget // 3 if attachments.get("results") else 0
         extra["attachments"], extra["attachments_next_offset"] = _attachments(
@@ -318,7 +335,7 @@ def run_wiki(
             data = transport.request_json(
                 acc, cred, "GET", f"{prefix}/search", params={"cql": cql, "limit": str(limit)}
             )
-            return [_confluence_item(acc, r) for r in (data.get("results") or []) if isinstance(r, dict)]
+            return [_confluence_item(acc, r) for r in response_rows(data, "results")]
         if action in {"get", "body", "storage", "attachments"}:
             return [_confluence_read(acc, cred, transport, action, item_id, limit, offset)]
     elif acc.provider == "notion":
@@ -330,7 +347,7 @@ def run_wiki(
             data = transport.request_json(
                 acc, cred, "POST", "/v1/search", body=payload, extra_headers=headers, allow_read_post=True
             )
-            return [_notion_item(acc, r) for r in (data.get("results") or []) if isinstance(r, dict)]
+            return [_notion_item(acc, r) for r in response_rows(data, "results")]
         if action == "get":
             if not item_id:
                 raise ValueError("notion get requires --id <page_id>")

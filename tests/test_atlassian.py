@@ -6,13 +6,14 @@ from typing import Any
 import pytest
 
 from workstation.config import AccountConfig, Credential
+from workstation.http import TransportError
 from workstation.providers.tracker import run_tracker
 from workstation.providers.wiki import run_wiki
 from workstation.schema import WorkstationItem, WorkstationResponse
 
 
 class ReadOnlyTransport:
-    def __init__(self, path: str, data: dict[str, Any]) -> None:
+    def __init__(self, path: str, data: object) -> None:
         self.path = path
         self.data = data
         self.params: dict[str, str] = {}
@@ -185,3 +186,46 @@ def test_long_jira_records_can_be_read_by_id(action: str) -> None:
     assert "".join(chunks) == value
     with pytest.raises(ValueError, match="Jira"):
         run_tracker(acc, Credential("none"), single, action, item_id="A-3", query="../private")
+
+
+@pytest.mark.parametrize("data", [
+    None, {"errorMessages": ["private detail"]}, {"comments": [None]}, {"comments": [], "total": "7"},
+    {"comments": [], "total": 9}, {"comments": [{"id": "1"}], "startAt": 0},
+    {"comments": [{"id": "1", "author": ["bad"]}]},
+])
+def test_jira_rejects_broken_comment_pages(data: object) -> None:
+    acc = AccountConfig("work", "tracker", "jira_dc", "https://site.test", "work")
+    tx = ReadOnlyTransport("/rest/api/2/issue/A-3/comment", data)
+    with pytest.raises(TransportError) as error:
+        run_tracker(acc, Credential("none"), tx, "comments", item_id="A-3", offset=4)
+    assert "private detail" not in str(error.value)
+
+
+@pytest.mark.parametrize("data", [
+    [], {"message": "denied"}, {"results": [None, {"title": "second"}]},
+    {"results": [], "_links": {"next": "/more"}}, {"results": [], "totalSize": True},
+    {"results": [{"title": "first"}], "start": 0}, {"results": [{"extensions": "bad"}]},
+])
+def test_confluence_rejects_broken_attachment_pages(data: object) -> None:
+    acc = AccountConfig("docs", "wiki", "confluence_dc", "https://site.test", "docs")
+    tx = ReadOnlyTransport("/rest/api/content/42/child/attachment", data)
+    with pytest.raises(TransportError):
+        run_wiki(acc, Credential("none"), tx, "attachments", item_id="42", offset=1)
+
+
+def test_partial_previews_allow_reading_from_the_beginning() -> None:
+    jira = AccountConfig("work", "tracker", "jira_dc", "https://site.test", "work")
+    tx = ReadOnlyTransport("/rest/api/2/issue/A-3", {
+        "key": "A-3", "fields": {"comment": {"startAt": 5, "total": 6, "comments": [{"id": "6", "body": "last"}]}},
+    })
+    item, = run_tracker(jira, Credential("none"), tx, "get", item_id="A-3")
+    extra = _wire(item, "get")
+    assert extra["comments"][0]["body"] == "last" and extra["comments_next_offset"] == 0
+
+    wiki = AccountConfig("docs", "wiki", "confluence_dc", "https://site.test", "docs")
+    tx = ReadOnlyTransport("/rest/api/content/42", {
+        "id": "42", "body": {"storage": {"value": "Text"}},
+        "children": {"attachment": {"results": [], "totalSize": 3}},
+    })
+    item, = run_wiki(wiki, Credential("none"), tx, "get", item_id="42")
+    assert _wire(item, "get")["attachments_next_offset"] == 0
