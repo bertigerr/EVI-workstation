@@ -5,7 +5,7 @@ role = "toolbox"
 default_profile = "text_only"
 
 [toolbox]
-broker_skills = ["workstation", "tracker", "wiki", "chat", "mail", "code"]
+broker_skills = ["workstation", "tracker", "wiki", "chat", "mail", "code", "mcp"]
 
 [security]
 sandbox = "bwrap"
