@@ -1,4 +1,4 @@
-"""Source code hosting adapters: GitLab (self-hosted / SaaS) and GitHub (GHE / github.com)."""
+"""Source code hosting adapters: GitLab, GitHub and Bitbucket Server/Data Center."""
 from __future__ import annotations
 
 from typing import Any
@@ -47,6 +47,64 @@ def _github_pr_item(acc: AccountConfig, row: dict[str, Any]) -> WorkstationItem:
     )
 
 
+def _bitbucket_item(acc: AccountConfig, row: dict[str, Any], *, pr: bool) -> WorkstationItem:
+    if not isinstance(row, dict):
+        raise ValueError("Invalid Bitbucket result")
+    repo = (row.get("toRef") or {}).get("repository") if pr else row
+    if not isinstance(repo, dict) or not repo.get("slug") or not (repo.get("project") or {}).get("key"):
+        raise ValueError("Bitbucket result is missing a repository or project")
+    if pr and not row.get("id"):
+        raise ValueError("Bitbucket result is missing the pull request ID")
+    slug = f"{repo['project']['key']}/{repo['slug']}"
+    ref = f"{slug}#{row['id']}" if pr else slug
+    links = (row.get("links") or {}).get("self") or []
+    user = (row.get("author") or {}).get("user") or {}
+    return WorkstationItem(
+        id=ref,
+        domain="code",
+        account=acc.id,
+        provider=acc.provider,
+        title=str(row.get("title") or slug),
+        subtitle=ref if pr else str(repo.get("name") or ""),
+        author=str(user.get("displayName") or user.get("name") or ""),
+        url=str(links[0].get("href", "")) if links else "",
+        snippet=clean_snippet(str(row.get("description") or ""), acc.max_snippet_chars),
+        badges=(str(row["state"]),) if pr and row.get("state") else (),
+    )
+
+
+def _bitbucket(
+    acc: AccountConfig, cred: Credential, transport: JsonTransport,
+    action: str, query: str, item_id: str, limit: int, offset: int,
+) -> list[WorkstationItem]:
+    api = "/rest/api/1.0"
+    params = {"limit": str(limit), "start": str(offset)}
+    if action == "repos":
+        path = f"{api}/repos"
+        if query:
+            params["name"] = query
+    elif action == "prs" and not item_id:
+        path = f"{api}/dashboard/pull-requests"
+        params.update(state="OPEN", role="REVIEWER")
+    elif action in {"pr", "prs"}:
+        slug, sep, number = item_id.partition("#")
+        project, repo = safe_repo_slug(slug, "Bitbucket PROJECT/repo").split("/")
+        path = f"{api}/projects/{project}/repos/{repo}/pull-requests"
+        if action == "pr":
+            pr_id = safe_numeric_id(number, "Bitbucket pull request ID")
+            row = transport.request_json(acc, cred, "GET", f"{path}/{pr_id}")
+            return [_bitbucket_item(acc, row, pr=True)]
+        if sep:
+            raise ValueError("Bitbucket prs expects --id PROJECT/repo")
+        params["state"] = "OPEN"
+    else:
+        raise ValueError(f"Unsupported Bitbucket action {action!r}")
+    data = transport.request_json(acc, cred, "GET", path, params=params)
+    if not isinstance(data, dict) or not isinstance(data.get("values"), list):
+        raise ValueError("Invalid Bitbucket page")
+    return [_bitbucket_item(acc, row, pr=action != "repos") for row in data["values"][:limit]]
+
+
 def run_code(
     acc: AccountConfig,
     cred: Credential,
@@ -56,7 +114,10 @@ def run_code(
     query: str = "",
     item_id: str = "",
     limit: int = 20,
+    offset: int = 0,
 ) -> list[WorkstationItem]:
+    if acc.provider == "bitbucket_dc":
+        return _bitbucket(acc, cred, transport, action, query, item_id, limit, offset)
     if acc.provider == "gitlab":
         if action == "repos":
             rows = transport.request_json(

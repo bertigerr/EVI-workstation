@@ -9,7 +9,7 @@ from typing import Any
 
 from workstation.config import AccountConfig, ConfigError, Credential, WorkstationConfig
 from workstation.http import JsonTransport, TransportError, UrllibTransport
-from workstation.providers.chat import run_chat
+from workstation.providers.chat import probe_telegram, run_chat
 from workstation.providers.code import run_code
 from workstation.providers.mail import gmail_api_prefix, run_mail
 from workstation.providers.tracker import run_tracker
@@ -19,9 +19,9 @@ from workstation.schema import WorkstationItem, WorkstationResponse
 PROVIDER_CATALOG: dict[str, tuple[str, ...]] = {
     "tracker": ("jira_dc", "jira_cloud", "gitlab_issues", "github_issues", "custom"),
     "wiki": ("confluence_dc", "confluence_cloud", "notion", "custom"),
-    "chat": ("rocketchat", "slack", "telegram", "custom"),
+    "chat": ("rocketchat", "slack", "telegram", "telegram_export", "custom"),
     "mail": ("msgraph", "gmail", "imap", "custom"),
-    "code": ("gitlab", "github", "custom"),
+    "code": ("gitlab", "github", "bitbucket_dc", "custom"),
 }
 
 
@@ -124,23 +124,30 @@ def _dispatch_one(
     title: str = "",
     body: str = "",
     limit: int = 20,
+    offset: int = 0,
 ) -> list[WorkstationItem]:
     if acc.provider == "custom":
         return _run_custom(
             acc, cred, transport, action, query=query, item_id=item_id, title=title, body=body, limit=limit
         )
     if acc.domain == "tracker":
-        return run_tracker(acc, cred, transport, action, query=query, item_id=item_id, body=body, limit=limit)
+        return run_tracker(
+            acc, cred, transport, action, query=query, item_id=item_id, body=body, limit=limit, offset=offset
+        )
     if acc.domain == "wiki":
-        return run_wiki(acc, cred, transport, action, query=query, item_id=item_id, title=title, body=body, limit=limit)
+        return run_wiki(
+            acc, cred, transport, action, query=query, item_id=item_id, title=title, body=body, limit=limit, offset=offset
+        )
     if acc.domain == "chat":
-        return run_chat(acc, cred, transport, action, channel=channel, query=query, body=body, limit=limit)
+        return run_chat(
+            acc, cred, transport, action, channel=channel, query=query, body=body, item_id=item_id, limit=limit
+        )
     if acc.domain == "mail":
         return run_mail(
             acc, cred, transport, action, query=query, item_id=item_id, to=to, subject=subject, body=body, limit=limit
         )
     if acc.domain == "code":
-        return run_code(acc, cred, transport, action, query=query, item_id=item_id, limit=limit)
+        return run_code(acc, cred, transport, action, query=query, item_id=item_id, limit=limit, offset=offset)
     raise ValueError(f"Unknown domain: {acc.domain!r}")
 
 
@@ -158,11 +165,14 @@ def execute_domain(
     title: str = "",
     body: str = "",
     limit: int = 20,
+    offset: int = 0,
     transport: JsonTransport | None = None,
 ) -> WorkstationResponse:
     """Run a domain action across one account, default account, or all accounts ('all')."""
     tx: JsonTransport = transport or UrllibTransport()
     try:
+        if offset < 0:
+            raise ConfigError("Offset must be non-negative")
         targets = cfg.resolve_accounts(domain, account)
     except ConfigError as exc:
         return WorkstationResponse(ok=False, domain=domain, action=action, account=account or "", error=str(exc))
@@ -186,6 +196,7 @@ def execute_domain(
                 title=title,
                 body=body,
                 limit=limit,
+                offset=offset,
             )
             all_items.extend(items)
             succeeded.append(acc.id)
@@ -305,6 +316,13 @@ def _probe_account(acc: AccountConfig, cred: Credential, transport: JsonTranspor
     if p == "notion":
         data = get("/v1/users/me", extra_headers={"Notion-Version": NOTION_VERSION})
         return str(data.get("name") or data.get("id") or "ok")
+    if p == "telegram_export":
+        return probe_telegram(acc, cred)
+    if p == "bitbucket_dc":
+        data = get("/rest/api/1.0/dashboard/pull-requests", params={"limit": "1", "role": "REVIEWER"})
+        if not isinstance(data.get("values"), list):
+            raise TransportError("Invalid Bitbucket dashboard response")
+        return acc.display_name
     if p == "rocketchat":
         data = get("/api/v1/me")
         return str(data.get("username") or data.get("name") or "ok")

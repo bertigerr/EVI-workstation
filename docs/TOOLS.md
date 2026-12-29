@@ -8,7 +8,7 @@ Start with **where the code should execute**. A script that only needs task file
 | Offline tool / document skill (`role = "toolbox"`) | `skills/<name>/{SKILL.md,skill.toml,scripts/run.py}` + `evi_tool` Micro-SDK | Offline `bwrap` with RO `/tool`, RO `/work`, RO `/inbox`, validated `/outbox` |
 | Instructions for a CLI agent (Agent Skill) | `skills/<name>/SKILL.md` and a pointer in workbench `AGENTS.md` | Read by a compatible CLI or the agent on request |
 | Script needing network or credentials | `[security].broker_skills` + `[security.skill_policies]` | Out-of-process host broker with sanitized env, temporary `HOME`, and scrubbed output |
-| Existing MCP server | Your worker's MCP client or a narrow adapter inside one skill | Wherever the client runs; [working example](#mcp) below |
+| Existing MCP server | [Built-in stdio broker](../README.md#optional-local-mcp-bridge) or an existing worker client | Host with explicit approval, or inside your worker; [examples](#mcp) |
 
 **Boundary in 1.1.0.** External toolkits mount cleanly as `role = "toolbox"` workbenches (`workbench.toml` + declarative `skills/<slug>/skill.toml` + `evi_tool` stdlib Micro-SDK). ROOT and UI API can invoke Pilot-approved offline skills (`<workbench>/skills/<slug>/SKILL.md`, run offline inside `bwrap` with separated `/tool`, `/work`, `/inbox`, `/outbox`) and `[security].broker_skills` entries (out-of-process with sanitized env, temporary `HOME`, and scrubbed output) via `skill_run(workbench, skill, args?, target_workbench?, attachments?)` at ~0 LLM tokens. ROOT does not automatically import third-party plugins or `mcpServers` schemas. New skills are compiled into quarantine and promoted via `evi skill distill | show | test | approve`. Operators can also delegate longer work via `proc_spawn` / `evi submit`. The `text_only` (`native_lite`) profile cannot run commands or see files.
 
@@ -113,12 +113,26 @@ In the second terminal: `evi submit tools-demo 'check broker' --profile broker_c
 - `WORKBENCH_RUNTIME` points to `<workbench>/.runtime/` (never store credentials there). Place private connector secrets in `0600` `<workbench>/.creds/*.json` outside Git. Use a protected JSON value or an **absolute** `file://` reference for brokered connectors. An `env://` reference requires the variable in the connector process: a direct CLI call can see exported variables that the broker intentionally filters out. Do not forward the entire host environment. Secret values are registered in `SecretScrubber` before output reaches ROOT, logs, or UI.
 - All callers (ROOT, worker `evi-ctl`, and UI API) go through `[security.skill_policies]` (`allow | require_approval | deny`), while per-account connector permissions (`read_only | draft | read_write`) are enforced directly by `workstation.toml` in `EVI-workstation`. The broker accepts up to 64 arguments, defaults to a 60s timeout, and caps combined stdout/stderr at 16,000 characters (`WorkstationResponse.to_json()` automatically compacts/truncates items cleanly to stay valid JSON under the cap). Never let a model supply arbitrary URLs, shell commands or host file paths. Keep irreversible side effects out of retryable tasks.
 
+## Existing secrets and read-only connectors
+
+To share a token without copying it, use `{"type":"bearer","token":"dotenv:///etc/connectors/config.env#JIRA_TOKEN"}` in `.creds/<auth_ref>.json`. `token`, `username`, `password` and `user_id` accept references. The UTF-8 dotenv file must be owned by the operator, mode `0600`, at most 64 KiB, with no symlinks or hard links. Use a single `NAME=value` line per variable. Optional `export`, single or double quotes and whitespace-separated `#` comments are supported. Values are literal: no shell commands, interpolation or loading the rest into the environment. The broker reads the current value on each call. Keep the file outside worker-visible directories.
+
+Use `--account ID` to select an account. Examples below show skill arguments after the skill name.
+
+- `chat groups`, `chat dms`, `chat history --channel group:ID`, `chat history --channel dm:ID`, `chat threads --channel ROOM`, `chat thread --id MESSAGE`, `chat search --query text`. Scope searches with `--channel` to limit exposure.
+- `wiki get --id 123` for readable Confluence content, `wiki storage --id 123` for markup, `wiki attachments --id 123` for attachment metadata and links. Continue with `--offset` from `extra.next_offset`.
+- `tracker get --id TEAM-42`, `tracker comments --id TEAM-42`, `tracker links --id TEAM-42`, `tracker fields --id TEAM-42` for Jira. Use `--offset` and `--limit` to page through records.
+- Set `provider = "bitbucket_dc"` with domain `code`, the Bitbucket Server/DC site root and a bearer token. Use `code repos --query demo`, `code prs` for open reviews, `code prs --id TEAM/demo`, or `code pr --id TEAM/demo#17`.
+- For a private Telegram archive, see [the chat skill](../skills/chat/SKILL.md). A Bot API token cannot authorize a personal session.
+
 ## MCP
 
-[Model Context Protocol](https://modelcontextprotocol.io/specification) defines client–server communication, not the `SKILL.md` format. Choose one approach:
+For a local stdio server, start with the [built-in bridge](../README.md#optional-local-mcp-bridge). No SDK or custom wrapper is required. Review the allowlist and grant only `workstation/mcp`. Use `servers`, `list --server ID`, then `call --server ID --tool NAME --arguments '{}'` with the tool's actual non-secret inputs.
+
+[Model Context Protocol](https://modelcontextprotocol.io/specification) defines client–server communication, not the `SKILL.md` format. Alternatives for other transports or tighter, operation-specific validation:
 
 1. **Your CLI already speaks MCP.** Register the server in that CLI's own configuration inside its runtime environment (program + argv array for stdio, URL + auth for Streamable HTTP). Confirm the method via `tools/list`, then invoke it with a known input via `tools/call`. Do not confuse MCP JSON-RPC with EVI worker NDJSON. `bwrap` does not inherit your home directory, `~/.local` binaries or host networking, so a local stdio server must be accessible **inside** the sandbox. For networked servers or credentials, use approach 2 instead of disabling isolation.
-2. **One repeatable operation.** Wrap it as a broker skill: `worker → evi-ctl → audited host adapter → MCP server → short result`. The client, its SDK and config stay outside EVI, and neither the full method catalog nor secrets enter ROOT context.
+2. **Host-side stdio.** Configure [the MCP broker skill](../skills/mcp/SKILL.md) and explicitly approve `workstation/mcp`. Only configured servers and tools are available. Review every allowed operation: a tool's read-only hint is not an access control.
 
 ### Example: Local Stdio MCP Server
 

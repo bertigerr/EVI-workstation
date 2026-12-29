@@ -12,13 +12,14 @@ Multiple accounts per domain are supported simultaneously (e.g., on-prem Conflue
 
 | Domain | Providers | Connection | Read Actions | Draft Actions (`mode = "draft"`) |
 | --- | --- | --- | --- | --- |
-| `tracker` | `jira_dc`, `jira_cloud`, `gitlab_issues`, `github_issues` | `base_url` + PAT/Basic + `ca_bundle` | `search`, `my-open`, `get` | `draft-comment` (preview card) |
-| `wiki` | `confluence_dc`, `confluence_cloud`, `notion` | `base_url` + PAT/Basic + `ca_bundle` | `search`, `get` | `draft` (preview card) |
-| `chat` | `rocketchat`, `slack` | `base_url`; Rocket.Chat user ID and token or Slack bearer token | `channels`, `history`, `search` | `draft` (preview only) |
+| `tracker` | `jira_dc`, `jira_cloud`, `gitlab_issues`, `github_issues` | `base_url` + PAT/Basic + `ca_bundle` | `search`, `my-open`, `get`; Jira: `comments`, `links`, `fields` | `draft-comment` (preview card) |
+| `wiki` | `confluence_dc`, `confluence_cloud`, `notion` | `base_url` + PAT/Basic + `ca_bundle` | `search`, `get`; Confluence: `body`, `storage`, `attachments` | `draft` (preview card) |
+| `chat` | `rocketchat`, `slack` | `base_url`; Rocket.Chat user ID and token or Slack bearer token | `channels`, `history`, `search`; Rocket.Chat: `groups`, `dms`, `threads`, `thread` | `draft` (preview only) |
+| `chat` | `telegram_export` | [Private Telegram Desktop JSON export](skills/chat/SKILL.md) | Offline `channels`, `history`, `search` | — |
 | `chat` | `telegram` | Bot API and bot token | `history` (pending bot updates, not a chat archive) | `draft` (preview only) |
 | `mail` | `msgraph`, `gmail` | `base_url` + bearer token | `unread`, `search`, `read` | `draft` saves to the remote Drafts folder; never sends |
 | `mail` | `imap` | `imaps://<host>:993` + username/password | `unread`, `search`, `read` | `draft` (preview only) |
-| `code` | `gitlab`, `github` | `base_url` (GitLab / GHE) + `ca_bundle` | `repos`, `prs`, `pr` | — |
+| `code` | `gitlab`, `github`, `bitbucket_dc` | Site URL (including Bitbucket context path), optional `ca_bundle` | `repos`, `prs`, `pr` | — |
 
 ## Offline Document Skills (No Credentials Required)
 
@@ -50,6 +51,8 @@ For the Jira example, keep `[defaults]` and `[accounts.corp_jira]`, remove the o
 
 The filename is `.creds/<auth_ref>.json`. Other credential types are `basic` (`username`, `password`), `rocketchat` (`user_id`, `token`), `header` (`header`, `token`) and `none`.
 
+Already have a private dotenv file? Use `{"type":"bearer","token":"dotenv:///absolute/path/config.env#JIRA_TOKEN"}` instead. Both files must be owned by you and mode `0600`. No symlinks, shell execution or variable expansion. The broker does not inherit shell credentials.
+
 **3. Check the connection and read an issue.** `status` checks the local configuration only. `ping` contacts the provider and checks authentication. Replace `ENG-42` with an issue you can read.
 
 ```bash
@@ -60,17 +63,14 @@ python3 skills/tracker/scripts/run.py get --account corp_jira --id ENG-42
 
 With multiple accounts in one domain, set one `default = true`, pass `--account <id>`, or use `--account all` to query all of them. Check `meta.account_errors` for partial failures even when `ok` is true.
 
-**4. Connect to EVI (optional).** [Install EVI](https://github.com/bertigerr/EVI-core#quick-start-2-minutes) and run `evi init` if you haven't set up a profile yet. Stop any running Entity service. Review `skills/` and [workbench.toml](workbench.toml) in this checkout. Mounting alone grants no broker access. The following command explicitly authorizes **all seven** declared skills, including `mcp`, to run on the host with access to workbench credentials:
+**4. Connect to EVI (optional).** Review `skills/tracker` and [workbench.toml](workbench.toml) before granting host execution. Inspect first, then approve only this connector:
 
 ```bash
-evi workbench mount . --approve-brokers
+evi workbench add-tool . tracker --account corp_jira
+evi workbench add-tool . tracker --account corp_jira --mount --approve-broker
 ```
 
-For a narrower grant, **instead** run `evi workbench mount .` and add only the skills you need to the existing `[security]` table in `~/.evi/kernel.toml` (or `$EVI_HOME/kernel.toml`). For example, to enable account checks and the tracker, include these entries in `broker_skills`:
-
-```toml
-broker_skills = ["workstation/workstation", "workstation/tracker"]
-```
+The second command queues a configuration reload. Rotate the chat epoch when prompted. Use `evi workbench add-tool . workstation --approve-broker` separately for account checks. Avoid blanket approval: it would include the optional MCP bridge.
 
 Start `evi` or `evi up --ui` to load the new configuration. If you already had an active conversation, use `/rotate` in the terminal chat to refresh the assistant's list of skills.
 
