@@ -49,6 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--title", default="", help="Page title for wiki draft")
         p.add_argument("--body", default="", help="Text body for draft actions (never auto-sent)")
         p.add_argument("--limit", type=int, default=20, help="Maximum combined results (default: 20)")
+        if dom in {"tracker", "wiki", "code"}:
+            p.add_argument("--offset", type=int, default=0, help="Page start for Jira, Confluence or Bitbucket")
 
     return parser
 
@@ -119,6 +121,7 @@ def run_cli(
         title=ns.title,
         body=ns.body,
         limit=limit,
+        offset=getattr(ns, "offset", 0),
         transport=transport,
     )
     return (0 if resp.ok else 1), resp

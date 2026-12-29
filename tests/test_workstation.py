@@ -555,6 +555,91 @@ def test_credential_permissions_symlinks_and_external_secret_refs(
     assert cfg.load_credential("corp_jira").token == "from-file-secret-888"
 
 
+def test_dotenv_refs_do_not_expand_interpolate_or_cache(tmp_path: Path) -> None:
+    root = _seed_workspace(tmp_path)
+    path = root / "shared.env"
+    path.write_text('export UID_RC = "user#1" # selected\nOTHER=sensitive\nTOKEN=a#b=$OTHER # literal\n')
+    path.chmod(0o600)
+    cfg = WorkstationConfig.load(root=root)
+    cred = root / ".creds" / "corp_rc.json"
+    cred.write_text(json.dumps({
+        "type": "rocketchat", "user_id": f"dotenv://{path}#UID_RC", "token": f"dotenv://{path}#TOKEN"
+    }))
+    result = cfg.load_credential("corp_rc")
+    assert result.user_id == "user#1"
+    assert result.token == "a#b=$OTHER"
+    path.write_text("UID_RC=user\nTOKEN='rotated # value'\n")
+    assert cfg.load_credential("corp_rc").token == "rotated # value"
+    assert "rotated" not in workstation_status(cfg).to_json()
+    for bad in ["TOKEN=", "MISSING=1", "TOKEN='unclosed", "TOKEN=one\nTOKEN=two"]:
+        path.write_text(f"UID_RC=user\nOTHER=private\n{bad}\n")
+        with pytest.raises(ConfigError) as err:
+            cfg.load_credential("corp_rc")
+        assert "private" not in str(err.value)
+
+
+def test_dotenv_disallows_insecure_aliases_and_invalid_refs(tmp_path: Path) -> None:
+    root = _seed_workspace(tmp_path)
+    cfg = WorkstationConfig.load(root=root)
+    path = root / "config.env"
+    path.write_text("TOKEN=private-value")
+    cred = root / ".creds" / "corp_jira.json"
+
+    def reject(ref: str) -> None:
+        cred.write_text(json.dumps({"token": ref}))
+        with pytest.raises(ConfigError):
+            cfg.load_credential("corp_jira")
+
+    for mode in (0o644, 0o400, 0o700):
+        path.chmod(mode)
+        reject(f"dotenv://{path}#TOKEN")
+    path.chmod(0o600)
+    (root / "link").symlink_to(path)
+    (root / "alias").symlink_to(root)
+    for address in ("config.env#TOKEN", f"{path}#", f"{path}#1BAD", f"{root}/link#TOKEN",
+                    f"{root}/alias/config.env#TOKEN", f"{path}#TOKEN#OTHER"):
+        reject(f"dotenv://{address}")
+    (root / "second").hardlink_to(path)
+    reject(f"dotenv://{path}#TOKEN")
+    (root / "second").unlink()
+    path.write_text("TOKEN=" + "a" * 65536)
+    reject(f"dotenv://{path}#TOKEN")
+
+
+def test_bitbucket_catalog_dashboard_and_scoped_pr(tmp_path: Path) -> None:
+    root = _seed_workspace(tmp_path)
+    with (root / "workstation.toml").open("a") as out:
+        out.write('[accounts.bb]\ndomain="code"\nprovider="bitbucket_dc"\nbase_url="https://git.example.org/bb"\n')
+    cred = root / ".creds" / "bb.json"
+    cred.write_text('{"token":"test-only"}')
+    cred.chmod(0o600)
+    repo = {"project": {"key": "TEAM"}, "slug": "demo", "name": "Demo"}
+    pr = {"id": 17, "toRef": {"repository": repo}, "title": "Enable search", "state": "OPEN",
+          "author": {"user": {"displayName": "Operator"}}}
+    api = "/rest/api/1.0"
+    prs = f"{api}/projects/TEAM/repos/demo/pull-requests"
+    tx = FakeTransport({
+        ("bb", "GET", f"{api}/repos"): {"values": [repo]},
+        ("bb", "GET", f"{api}/dashboard/pull-requests"): {"values": [pr]},
+        ("bb", "GET", prs): {"values": [pr]},
+        ("bb", "GET", f"{prs}/17"): pr,
+    })
+    for args, expected in [
+        (["code", "repos", "--query", "Demo", "--offset", "3"], "TEAM/demo"),
+        (["code", "prs"], "TEAM/demo#17"),
+        (["code", "prs", "--id", "TEAM/demo"], "TEAM/demo#17"),
+        (["code", "pr", "--id", "TEAM/demo#17"], "TEAM/demo#17"),
+        (["workstation", "ping"], "bb"),
+    ]:
+        status, response = run_cli(["--root", str(root), *args, "--account", "bb"], transport=tx)
+        assert status == 0 and response.items[0].id == expected
+    assert tx.calls[0][3] == {"name": "Demo", "start": "3", "limit": "20"}
+    for args in [["pr", "--id", "../demo#1"], ["pr", "--id", "TEAM/demo#../"], ["prs", "--offset", "-1"]]:
+        status, response = run_cli(["--root", str(root), "code", *args, "--account", "bb"], transport=tx)
+        assert status == 1 and not response.ok
+    assert len(tx.calls) == 5
+
+
 def test_redirect_header_leak_blocked_and_path_imap_injection_rejected(tmp_path: Path) -> None:
     import http.server
     import threading
@@ -757,6 +842,9 @@ def test_custom_provider_get_ping_and_mode_guard(tmp_path: Path) -> None:
     )
     code_p, ping_resp = run_cli(["--root", str(root), "workstation", "ping", "--account", "custom_forge"], transport=tx)
     assert code_p == 0 and ping_resp.ok is True and ping_resp.items[0].author == "healthy"
+    tx.responses[("custom_forge", "GET", "")] = {"ok": False}
+    code_p, ping_resp = run_cli(["--root", str(root), "workstation", "ping", "--account", "custom_forge"], transport=tx)
+    assert code_p == 1 and not ping_resp.ok
 
     code_g, get_resp = run_cli(
         ["--root", str(root), "code", "get", "--account", "custom_forge", "--id", "/repos"], transport=tx
@@ -1023,3 +1111,34 @@ def test_jira_cloud_search_jql_adf_description_and_telegram_channels(tmp_path: P
     assert [item.id for item in tg_resp.items] == ["100", "200"]
     assert [item.title for item in tg_resp.items] == ["Ops", "alerts"]
 
+
+
+def test_ping_never_contacts_paused_accounts(tmp_path: Path) -> None:
+    root = _seed_workspace(tmp_path)
+    prefix = ["--root", str(root), "workstation"]
+    assert run_cli([*prefix, "set-mode", "--account", "corp_jira", "--enabled", "false"])[0] == 0
+    tx = FakeTransport({("corp_jira", "GET", "/rest/api/2/myself"): {"displayName": "Alice"}})
+    code, response = run_cli([*prefix, "ping", "--account", "corp_jira"], transport=tx)
+    assert code == 1 and "disabled" in (response.error or "")
+    assert not tx.calls
+    for args in ([], ["--account", "all"]):
+        _, response = run_cli([*prefix, "ping", *args], transport=tx)
+        assert response.meta["total"] == 6
+        assert all(item.id != "corp_jira" for item in response.items)
+        assert not any(call[0] == "corp_jira" for call in tx.calls)
+
+    for name in WorkstationConfig.load(root=root).accounts:
+        assert run_cli([*prefix, "set-mode", "--account", name, "--enabled", "false"])[0] == 0
+    tx.calls.clear()
+    code, response = run_cli([*prefix, "ping"], transport=tx)
+    assert code == 1 and not tx.calls and response.meta["total"] == 0
+
+
+@pytest.mark.parametrize("reply", [[], {}, {"ok": False}, {"error": "unavailable"}])
+def test_ping_requires_a_valid_identity_response(tmp_path: Path, reply: object) -> None:
+    root = _seed_workspace(tmp_path)
+    tx = FakeTransport({("corp_jira", "GET", "/rest/api/2/myself"): reply})
+    code, response = run_cli(["--root", str(root), "workstation", "ping", "--account", "corp_jira"], transport=tx)
+    assert code == 1 and not response.ok
+    assert response.items[0].extra["ok"] is False
+    assert response.meta == {"healthy": 0, "failed": 1, "total": 1}

@@ -1,6 +1,6 @@
 [skill]
 title = "Wiki & Knowledge Base"
-summary = "Search and read Confluence and Notion pages or prepare draft previews."
+summary = "Read Confluence pages, tables, PlantUML, source and attachments; search Notion or preview drafts."
 kind = "connector"
 mode = "draft"
 card_schema = "evi.workstation.v1"
@@ -10,7 +10,7 @@ name = "action"
 type = "enum"
 required = true
 default = "search"
-choices = ["search", "get", "draft"]
+choices = ["search", "get", "body", "storage", "attachments", "draft"]
 description = "Wiki operation"
 
 [[args]]
@@ -49,4 +49,11 @@ name = "limit"
 flag = "--limit"
 type = "integer"
 default = "20"
-description = "Maximum items returned"
+description = "Maximum search results or attachments"
+
+[[args]]
+name = "offset"
+flag = "--offset"
+type = "integer"
+default = "0"
+description = "Confluence next_offset: characters for get/body/storage, records for attachments"

@@ -1,6 +1,6 @@
 [skill]
 title = "Code Hosting"
-summary = "Inspect repositories and pull/merge requests across GitLab and GitHub."
+summary = "Inspect repositories and pull/merge requests across GitLab, GitHub and Bitbucket Server/DC."
 kind = "connector"
 mode = "read"
 card_schema = "evi.workstation.v1"
@@ -38,3 +38,10 @@ flag = "--limit"
 type = "integer"
 default = "20"
 description = "Maximum items returned"
+
+[[args]]
+name = "offset"
+flag = "--offset"
+type = "integer"
+default = "0"
+description = "Bitbucket page start"

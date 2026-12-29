@@ -1,0 +1,32 @@
+[skill]
+title = "Local MCP bridge"
+summary = "Discover and call operator-approved tools on local stdio MCP servers. Calls may have side effects."
+kind = "connector"
+mode = "write"
+card_schema = "evi.workstation.v1"
+
+[[args]]
+name = "action"
+type = "enum"
+required = true
+default = "servers"
+choices = ["servers", "list", "call"]
+description = "Show configured servers, list allowed tool schemas, or invoke one tool"
+
+[[args]]
+name = "server"
+flag = "--server"
+type = "string"
+description = "Configured server ID for list or call"
+
+[[args]]
+name = "tool"
+flag = "--tool"
+type = "string"
+description = "Exact allowed tool name for call, or an optional filter for list"
+
+[[args]]
+name = "arguments"
+flag = "--arguments"
+type = "string"
+description = "One non-secret JSON object for call; use {} if the tool takes no arguments"

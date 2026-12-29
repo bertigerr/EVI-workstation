@@ -1,6 +1,6 @@
 [skill]
 title = "Team Chat"
-summary = "List channels, read history, search messages, or prepare draft previews."
+summary = "Read channels, private groups, DMs, threads, and Telegram exports. Search messages or preview a draft."
 kind = "connector"
 mode = "draft"
 card_schema = "evi.workstation.v1"
@@ -10,14 +10,20 @@ name = "action"
 type = "enum"
 required = true
 default = "channels"
-choices = ["channels", "history", "search", "draft"]
+choices = ["channels", "groups", "dms", "history", "threads", "thread", "search", "draft"]
 description = "Chat operation"
 
 [[args]]
 name = "channel"
 flag = "--channel"
 type = "string"
-description = "Room or channel ID"
+description = "ID from channels, groups or dms; keep the group: or dm: prefix"
+
+[[args]]
+name = "id"
+flag = "--id"
+type = "string"
+description = "Rocket.Chat thread root message ID, or next_id from an all-room search"
 
 [[args]]
 name = "query"

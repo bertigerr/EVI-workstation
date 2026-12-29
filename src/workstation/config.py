@@ -15,7 +15,7 @@ from workstation import DOMAINS, MODES
 
 ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
-_SECRET_REF_SCHEMES = ("env://", "file://")
+_SECRET_REF_SCHEMES = ("env://", "file://", "dotenv://")
 _MAX_CRED_FILE_BYTES = 65_536
 
 
@@ -271,19 +271,36 @@ class WorkstationConfig:
         return cred
 
 
-def _read_private_file_text(path: Path) -> str:
-    expanded = path.expanduser()
+def _open_dotenv(path: Path) -> int:
+    # Walk by directory descriptor: O_NOFOLLOW on the last component alone
+    # would still allow a symlinked ancestor (or a directory swap).
+    if path.anchor != "/" or ".." in path.parts or not path.name:
+        raise ConfigError("dotenv:// requires an absolute file path without '..'")
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    parent = os.open("/", flags | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return os.open(path.name, flags | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def _read_private_file_text(path: Path, *, dotenv: bool = False) -> str:
+    expanded = path if dotenv else path.expanduser()
     if expanded.is_symlink():
         raise ConfigError(f"Secret file must not be a symlink: {expanded}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(expanded, flags)
+        fd = _open_dotenv(expanded) if dotenv else os.open(expanded, flags)
     except OSError as exc:
         raise ConfigError(f"Cannot safely open secret file {expanded}: {exc}") from None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ConfigError(f"Secret file must be a regular file: {expanded}")
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ConfigError(f"Secret file must be a regular file without hard links: {expanded}")
         if os.name == "posix":
             if st.st_uid != os.getuid():
                 raise ConfigError(f"Secret file {expanded} is not owned by the current user")
@@ -292,22 +309,55 @@ def _read_private_file_text(path: Path) -> str:
                 raise ConfigError(
                     f"Credential file {expanded} has overly permissive mode {mode:04o}; run chmod 600 {expanded}"
                 )
+            if dotenv and mode != 0o600:
+                raise ConfigError("dotenv:// file must have mode 0600")
         if st.st_size > _MAX_CRED_FILE_BYTES:
             raise ConfigError(f"Credential file exceeds size limit: {expanded}")
-        data = os.read(fd, _MAX_CRED_FILE_BYTES + 1)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(_MAX_CRED_FILE_BYTES + 1)
         if len(data) > _MAX_CRED_FILE_BYTES:
             raise ConfigError(f"Credential file exceeds size limit: {expanded}")
-        return data.decode("utf-8").strip()
+        try:
+            return data.decode("utf-8-sig").strip()
+        except UnicodeDecodeError:
+            raise ConfigError("Credential file must use UTF-8") from None
     finally:
         os.close(fd)
+
+
+def _dotenv_secret(ref: str) -> str:
+    path, _, name = ref.removeprefix("dotenv://").partition("#")
+    if not path.startswith("/") or "\0" in path or not _ENV_VAR_RE.fullmatch(name):
+        raise ConfigError("Expected dotenv:///absolute/path/config.env#VARIABLE")
+    text = _read_private_file_text(Path(path), dotenv=True)
+    value: str | None = None
+    for line in text.splitlines():
+        key, sep, raw = line.strip().partition("=")
+        if not sep or re.sub(r"^export\s+", "", key).strip() != name:
+            continue
+        if value is not None:
+            raise ConfigError("Duplicate variable in dotenv file")
+        raw = raw.strip()
+        if raw.startswith(("'", '"')):
+            match = re.fullmatch(r"""(['"])(.*?)\1(?:\s+#.*)?""", raw)
+            if not match:
+                raise ConfigError("Malformed quoted dotenv value")
+            value = match[2]
+        else:
+            value = re.split(r"\s+#", raw, maxsplit=1)[0].rstrip()
+    if not value or not value.strip() or "\0" in value:
+        raise ConfigError("Requested dotenv variable is missing or empty")
+    return value
 
 
 def _resolve_field_secret(raw: str) -> str:
     val = raw.strip()
     if val.startswith(("keyring://", "pass://", "op://", "systemd-creds://", "vault://")):
-        raise ConfigError("Unsupported credential reference; migrate to env:// or an absolute file:// reference")
+        raise ConfigError("Unsupported credential reference; use env://, file:// or dotenv://")
     if not val or not any(val.startswith(s) for s in _SECRET_REF_SCHEMES):
         return val
+    if val.startswith("dotenv://"):
+        return _dotenv_secret(val)
     if val.startswith("env://"):
         var = val.removeprefix("env://").strip()
         if not _ENV_VAR_RE.fullmatch(var):
