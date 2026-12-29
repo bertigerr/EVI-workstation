@@ -241,6 +241,14 @@ def test_multi_account_wiki_fanout_and_partial_error(tmp_path: Path) -> None:
     assert len(partial.items) == 1
     assert "corp_confluence" in partial.meta["account_errors"]
 
+    # A provider error inside a successful HTTP response must not look like an empty search.
+    tx_partial.responses[("corp_confluence", "GET", "/rest/api/search")] = {"message": "private error"}
+    partial = execute_domain(cfg, "wiki", "search", account="all", query="VPN", transport=tx_partial)
+    assert partial.ok and partial.meta["partial"]
+    assert partial.meta["accounts_succeeded"] == ["team_notion"]
+    assert partial.items[0].title == "Team Roadmap"
+    assert "private error" not in partial.to_json()
+
 
 def test_all_five_domains_normalized_envelope(tmp_path: Path) -> None:
     root = _seed_workspace(tmp_path)

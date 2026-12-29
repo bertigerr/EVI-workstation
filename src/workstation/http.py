@@ -8,6 +8,7 @@ import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.client import HTTPException
 from typing import Any, Protocol
 
 from workstation import __version__
@@ -53,8 +54,9 @@ def safe_numeric_id(value: str, label: str) -> str:
 
 def redact_credential_text(text: str, cred: Credential) -> str:
     out = text
-    for secret in (cred.token, cred.password):
-        if secret and len(secret) >= 4:
+    basic = build_auth_headers(cred)["Authorization"].removeprefix("Basic ") if cred.type == "basic" else ""
+    for secret in (basic, cred.token, cred.password):
+        if secret:
             out = out.replace(secret, "***REDACTED***")
             out = out.replace(urllib.parse.quote(secret, safe=""), "***REDACTED***")
     return out
@@ -179,15 +181,29 @@ class UrllibTransport:
             with opener.open(req, timeout=account.timeout_sec) as resp:  # noqa: S310
                 raw = resp.read(account.max_response_bytes + 1)
         except urllib.error.HTTPError as exc:
-            if 300 <= exc.code < 400:
-                raise TransportError(
-                    f"HTTP redirect ({exc.code}) blocked for {account.id} to prevent credential leakage"
-                ) from None
-            detail = redact_credential_text(exc.read(512).decode("utf-8", errors="replace").strip(), cred)
-            raise TransportError(f"HTTP {exc.code} from {account.id}: {detail[:200]}") from None
+            with exc:
+                if 300 <= exc.code < 400:
+                    raise TransportError(
+                        f"HTTP redirect ({exc.code}) blocked for {account.id} to prevent credential leakage"
+                    ) from None
+                status = f"HTTP {exc.code} from {account.id}"
+                try:
+                    detail_bytes = exc.read(513)
+                except (HTTPException, OSError):
+                    raise TransportError(status) from None
+                # A cut-off credential cannot be reliably redacted.
+                if len(detail_bytes) > 512:
+                    raise TransportError(status) from None
+                detail = redact_credential_text(detail_bytes.decode("utf-8", errors="replace"), cred).strip()
+                raise TransportError(f"{status}: {detail[:200]}") from None
         except urllib.error.URLError as exc:
             reason = redact_credential_text(str(exc.reason), cred)
             raise TransportError(f"Network error talking to {account.id}: {reason}") from None
+        except (HTTPException, OSError) as exc:
+            # Protocol errors may include a malformed status line or a credential-bearing URL.
+            raise TransportError(f"Network error talking to {account.id}: {type(exc).__name__}") from None
+        except ValueError:
+            raise TransportError(f"Invalid HTTP request or response for {account.id}") from None
 
         if len(raw) > account.max_response_bytes:
             raise TransportError(
@@ -199,3 +215,5 @@ class UrllibTransport:
             return json.loads(raw.decode("utf-8"))
         except json.JSONDecodeError as exc:
             raise TransportError(f"Invalid JSON from {account.id}: {exc.msg}") from None
+        except (ValueError, RecursionError):
+            raise TransportError(f"Invalid JSON from {account.id}") from None
