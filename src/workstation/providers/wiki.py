@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
+from html.parser import HTMLParser
 from typing import Any
+from urllib.parse import quote, quote_plus, urlsplit
 
 from workstation.config import AccountConfig, Credential
 from workstation.http import JsonTransport, safe_path_segment
+from workstation.providers._atlassian import detail_budget, record_page, text_page
 from workstation.schema import WorkstationItem, clean_snippet
 
 NOTION_VERSION = "2022-06-28"
@@ -23,19 +27,144 @@ def confluence_api_prefix(acc: AccountConfig) -> str:
 
 
 def _confluence_web_url(acc: AccountConfig, webui: str) -> str:
-    if not webui.startswith("/"):
-        return webui or acc.base_url
-    if acc.provider != "confluence_cloud":
-        return f"{acc.base_url}{webui}"
     base = acc.base_url.rstrip("/")
-    has_wiki_base = base.lower().endswith("/wiki")
-    has_wiki_path = webui.lower().startswith("/wiki/")
-    if has_wiki_base:
-        return f"{base[:-5]}{webui}" if has_wiki_path else f"{base}{webui}"
-    return f"{base}{webui}" if has_wiki_path else f"{base}/wiki{webui}"
+    if not webui:
+        return base
+    if webui.startswith(("https://", "http://")):
+        return webui
+    context = urlsplit(base).path
+    if acc.provider == "confluence_cloud" and not context.lower().endswith("/wiki"):
+        base += "/wiki"
+        context += "/wiki"
+    path = "/" + webui.lstrip("/")
+    if context and path.lower().startswith(context.lower() + "/"):
+        return base[:-len(context)] + path
+    return base + path
 
 
-def _confluence_item(acc: AccountConfig, row: dict[str, Any]) -> WorkstationItem:
+class _StorageReader(HTMLParser):
+    """Render Confluence storage XHTML as readable text without fetching embeds."""
+
+    def __init__(self, acc: AccountConfig, page_id: str) -> None:
+        super().__init__()
+        self.acc = acc
+        self.page_id = page_id
+        self.parts: list[str] = []
+        self.in_row = False
+        self.literal = False
+        self.macro = ""
+        self.parameter = ""
+        self.href = ""
+
+    def _line(self) -> None:
+        if self.parts and not self.parts[-1].endswith("\n"):
+            self.parts.append("\n")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"p", "div", "ul", "ol", "table", "blockquote"} and not self.in_row:
+            self._line()
+        elif tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            self._line()
+            self.parts.append("#" * int(tag[1]) + " ")
+        elif tag == "li":
+            self._line()
+            self.parts.append("- ")
+        elif tag == "br":
+            self.parts.append("\n")
+        elif tag == "tr":
+            self._line()
+            self.in_row = True
+            self.parts.append("|")
+        elif tag in {"th", "td"}:
+            self.parts.append(" ")
+        elif tag in {"ac:structured-macro", "ac:macro"}:
+            self.macro = (dict(attrs).get("ac:name") or "").lower()
+        elif tag == "ac:parameter":
+            self.parameter = dict(attrs).get("ac:name") or ""
+        elif tag in {"ac:plain-text-body", "pre"}:
+            self._line()
+            self.literal = True
+            self.parts.append("```plantuml\n" if "plantuml" in self.macro else "```\n")
+        elif tag == "a":
+            self.href = dict(attrs).get("href") or ""
+        elif tag in {"ri:attachment", "ri:page", "ri:url"}:
+            fields = dict(attrs)
+            label = fields.get("ri:filename") or fields.get("ri:content-title") or fields.get("ri:value")
+            if label:
+                self.parts.append(f"[{label}]")
+                space = fields.get("ri:space-key")
+                if tag == "ri:attachment":
+                    path = f"/download/attachments/{self.page_id}/{quote(label, safe='')}"
+                    self.parts.append(f" ({_confluence_web_url(self.acc, path)})")
+                elif tag == "ri:page" and space:
+                    path = f"/display/{quote(space, safe='')}/{quote_plus(label, safe='')}"
+                    self.parts.append(f" ({_confluence_web_url(self.acc, path)})")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"td", "th"}:
+            self.parts.append(" |")
+        elif tag == "tr":
+            self.in_row = False
+            self._line()
+        elif tag in {"ac:structured-macro", "ac:macro"}:
+            self.macro = ""
+        elif tag == "ac:parameter":
+            self.parameter = ""
+        elif tag in {"ac:plain-text-body", "pre"}:
+            self.literal = False
+            self._line()
+            self.parts.append("```\n")
+        elif tag == "a":
+            if self.href.startswith(("https://", "http://", "/")):
+                self.parts.append(f" ({_confluence_web_url(self.acc, self.href)})")
+            self.href = ""
+        elif tag in {"p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6"} and not self.in_row:
+            self._line()
+
+    def handle_data(self, data: str) -> None:
+        if self.parameter == "language" and data.strip().lower() == "plantuml":
+            self.macro = "plantuml"
+        elif self.literal:
+            self.parts.append(data)
+        elif data.strip() or (self.parts and not self.parts[-1].endswith("\n") and not self.in_row):
+            self.parts.append(re.sub(r"\s+", " ", data))
+
+    def unknown_decl(self, data: str) -> None:
+        # HTMLParser delivers <![CDATA[...]]> here, including PlantUML source.
+        if data.startswith("CDATA["):
+            self.parts.append(data[6:])
+
+
+def _attachment(acc: AccountConfig, page_id: str, row: dict[str, Any]) -> dict[str, Any]:
+    title = str(row.get("title") or "")
+    download = str((row.get("_links") or {}).get("download") or "")
+    # Never relay signed query strings or use a response URL as a transport target.
+    if download.startswith(acc.base_url.rstrip("/") + "/"):
+        download = download[len(acc.base_url.rstrip("/")):]
+    if not download.startswith("/") or download.startswith("//") or "\\" in download:
+        download = f"/download/attachments/{page_id}/{quote(title, safe='')}"
+    path = quote(download.split("?", 1)[0].split("#", 1)[0], safe="/%")
+    ext = row.get("extensions") or {}
+    return {
+        "id": str(row.get("id", "")), "title": title,
+        "media_type": ext.get("mediaType") or (row.get("metadata") or {}).get("mediaType", ""),
+        "size_bytes": ext.get("fileSize"), "url": _confluence_web_url(acc, path),
+    }
+
+
+def _attachments(
+    acc: AccountConfig, page_id: str, data: dict[str, Any], offset: int, limit: int, budget: int,
+    *, preview: bool = False,
+) -> tuple[list[dict[str, Any]], int | None]:
+    rows = data.get("results") or []
+    more = bool((data.get("_links") or {}).get("next")) or offset + len(rows) < data.get("totalSize", 0)
+    return record_page(
+        (_attachment(acc, page_id, row) for row in rows if isinstance(row, dict)),
+        offset, limit, budget, more=more, preview=preview,
+    )
+
+
+def _confluence_item(acc: AccountConfig, row: dict[str, Any], *, preview: str | None = None) -> WorkstationItem:
     raw_content = row.get("content")
     content: dict[str, Any] = raw_content if isinstance(raw_content, dict) else row
     page_id = str(content.get("id", ""))
@@ -44,7 +173,8 @@ def _confluence_item(acc: AccountConfig, row: dict[str, Any]) -> WorkstationItem
     links = content.get("_links") or row.get("_links") or {}
     webui = str(links.get("webui", ""))
     url = _confluence_web_url(acc, webui)
-    body_html = str((((content.get("body") or {}).get("storage") or {}).get("value")) or row.get("excerpt") or "")
+    if preview is None:
+        preview = str(((content.get("body") or {}).get("storage") or {}).get("value") or row.get("excerpt") or "")
     version = content.get("version") or {}
     author = str((version.get("by") or {}).get("displayName", ""))
     ts = str(version.get("when", row.get("lastModified", "")))
@@ -58,9 +188,57 @@ def _confluence_item(acc: AccountConfig, row: dict[str, Any]) -> WorkstationItem
         author=author,
         ts=ts,
         url=url,
-        snippet=clean_snippet(body_html, acc.max_snippet_chars),
+        snippet=clean_snippet(preview, acc.max_snippet_chars),
         badges=(space,) if space else (),
     )
+
+
+def _confluence_read(
+    acc: AccountConfig, cred: Credential, transport: JsonTransport, action: str, item_id: str, limit: int, offset: int,
+) -> WorkstationItem:
+    if not item_id:
+        raise ValueError(f"wiki {action} requires --id <page_id>")
+    safe_id = safe_path_segment(item_id, "Confluence page ID")
+    path = f"{confluence_api_prefix(acc)}/content/{safe_id}"
+    if action == "attachments":
+        data = transport.request_json(
+            acc, cred, "GET", f"{path}/child/attachment", params={"start": str(offset), "limit": str(limit)},
+        )
+        item = WorkstationItem(
+            id=item_id, domain="wiki", account=acc.id, provider=acc.provider, title=f"Attachments on {item_id}",
+            url=_confluence_web_url(acc, f"/pages/viewpageattachments.action?pageId={safe_id}"),
+        )
+        item, budget = detail_budget(item)
+        rows, next_offset = _attachments(acc, safe_id, data, offset, limit, budget)
+        return replace(item, extra={"attachments": rows, "offset": offset, "next_offset": next_offset})
+
+    expand = "body.storage,version,space"
+    if action == "get" and not offset:
+        expand += ",children.attachment"
+    data = transport.request_json(acc, cred, "GET", path, params={"expand": expand})
+    storage = ((data.get("body") or {}).get("storage") or {}).get("value")
+    if not isinstance(storage, str):
+        raise ValueError("Confluence page has no readable storage body")
+    if action == "storage":
+        text = storage
+    else:
+        reader = _StorageReader(acc, safe_id)
+        reader.feed(storage)
+        reader.close()
+        text = "".join(reader.parts).strip()
+    item, budget = detail_budget(_confluence_item(acc, data, preview=text[:2000]))
+    extra: dict[str, Any] = {
+        "format": "storage" if action == "storage" else "text", "version": (data.get("version") or {}).get("number"),
+    }
+    attachments = (data.get("children") or {}).get("attachment")
+    if isinstance(attachments, dict) and "results" in attachments:
+        room = budget // 3 if attachments.get("results") else 0
+        extra["attachments"], extra["attachments_next_offset"] = _attachments(
+            acc, safe_id, attachments, 0, limit, room, preview=True,
+        )
+        budget -= room
+    extra.update(text_page(text, offset, budget))
+    return replace(item, extra=extra)
 
 
 def _notion_title(page: dict[str, Any]) -> str:
@@ -106,6 +284,7 @@ def run_wiki(
     title: str = "",
     body: str = "",
     limit: int = 20,
+    offset: int = 0,
 ) -> list[WorkstationItem]:
     if action == "draft":
         acc.require_mode("draft")
@@ -126,8 +305,8 @@ def run_wiki(
             )
         ]
     if acc.provider in {"confluence_dc", "confluence_cloud"}:
-        prefix = confluence_api_prefix(acc)
         if action == "search":
+            prefix = confluence_api_prefix(acc)
             is_cql = bool(
                 re.search(
                     r"\b(?:type|space|title|text|label|creator|contributor|ancestor|parent|id)\s*(?:=|!=|~|!~|\bin\b)",
@@ -140,14 +319,8 @@ def run_wiki(
                 acc, cred, "GET", f"{prefix}/search", params={"cql": cql, "limit": str(limit)}
             )
             return [_confluence_item(acc, r) for r in (data.get("results") or []) if isinstance(r, dict)]
-        if action == "get":
-            if not item_id:
-                raise ValueError("wiki get requires --id <page_id>")
-            safe_id = safe_path_segment(item_id, "Confluence page ID")
-            data = transport.request_json(
-                acc, cred, "GET", f"{prefix}/content/{safe_id}", params={"expand": "body.storage,version,space"}
-            )
-            return [_confluence_item(acc, data)] if isinstance(data, dict) else []
+        if action in {"get", "body", "storage", "attachments"}:
+            return [_confluence_read(acc, cred, transport, action, item_id, limit, offset)]
     elif acc.provider == "notion":
         headers = {"Notion-Version": NOTION_VERSION}
         if action == "search":

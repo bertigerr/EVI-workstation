@@ -1,10 +1,15 @@
 """Issue tracker adapters: Jira Data Center/Server, Jira Cloud, GitLab Issues, GitHub Issues."""
 from __future__ import annotations
 
+import json
+import re
+from collections.abc import Iterator
+from dataclasses import replace
 from typing import Any
 
 from workstation.config import AccountConfig, Credential
 from workstation.http import JsonTransport, safe_numeric_id, safe_path_segment, safe_repo_slug
+from workstation.providers._atlassian import detail_budget, record_page, text_page
 from workstation.schema import WorkstationItem, clean_snippet
 
 
@@ -12,22 +17,23 @@ def _escape_jql_string(raw: str) -> str:
     return raw.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
 
 
-def _extract_adf_text(node: Any, *, max_chars: int = 4096) -> str:
+def _extract_adf_text(node: Any, *, max_chars: int | None = None) -> str:
     """Flatten Jira Cloud Atlassian Document Format (ADF) JSON into bounded plain text."""
     if isinstance(node, str):
-        return node
+        return node[:max_chars]
     if not isinstance(node, dict):
         return ""
     parts: list[str] = []
     used = 0
     stack: list[tuple[Any, int]] = [(node, 0)]
-    while stack and used < max_chars:
+    while stack and (max_chars is None or used < max_chars):
         cur, depth = stack.pop()
         if depth > 24 or not isinstance(cur, dict):
             continue
         ntype = cur.get("type")
-        if ntype == "text":
-            txt = cur.get("text")
+        if ntype in {"text", "mention", "emoji", "inlineCard"}:
+            attrs = cur.get("attrs") or {}
+            txt = cur.get("text") or attrs.get("text") or attrs.get("shortName") or attrs.get("url")
             if isinstance(txt, str) and txt:
                 parts.append(txt)
                 used += len(txt)
@@ -43,7 +49,7 @@ def _extract_adf_text(node: Any, *, max_chars: int = 4096) -> str:
         if isinstance(children, list):
             for child in reversed(children):
                 stack.append((child, depth + 1))
-    return "".join(parts).strip()
+    return "".join(parts).strip()[:max_chars]
 
 
 def _jira_item(acc: AccountConfig, issue: dict[str, Any]) -> WorkstationItem:
@@ -53,7 +59,7 @@ def _jira_item(acc: AccountConfig, issue: dict[str, Any]) -> WorkstationItem:
     priority = str((fields.get("priority") or {}).get("name", ""))
     assignee = str((fields.get("assignee") or {}).get("displayName", ""))
     updated = str(fields.get("updated", ""))
-    desc_text = _extract_adf_text(fields.get("description"))
+    desc_text = _extract_adf_text(fields.get("description"), max_chars=acc.max_snippet_chars + 1)
     badges = tuple(b for b in (status, priority) if b)
     return WorkstationItem(
         id=key,
@@ -84,19 +90,107 @@ def _jira_search(
     return [_jira_item(acc, row) for row in (data.get("issues") or []) if isinstance(row, dict)]
 
 
+def _comment(row: dict[str, Any]) -> dict[str, Any]:
+    author = row.get("author") or {}
+    return {
+        "id": str(row.get("id", "")), "author": author.get("displayName") or author.get("name", ""),
+        "created": row.get("created", ""), "updated": row.get("updated", ""),
+        "body": _extract_adf_text(row.get("body")),
+    }
+
+
+def _issue_links(acc: AccountConfig, fields: dict[str, Any], offset: int) -> Iterator[dict[str, Any]]:
+    links = fields.get("issuelinks") or []
+    for index in range(offset, len(links)):
+        link = links[index]
+        direction = "inward" if link.get("inwardIssue") else "outward"
+        issue = link.get(direction + "Issue") or {}
+        relation = link.get("type") or {}
+        details = issue.get("fields") or {}
+        key = str(issue.get("key", ""))
+        yield {
+            "key": key, "direction": direction, "relation": relation.get(direction) or relation.get("name", ""),
+            "summary": details.get("summary", ""), "status": (details.get("status") or {}).get("name", ""),
+            "url": f"{acc.base_url}/browse/{safe_path_segment(key, 'linked Jira key')}" if key else "",
+        }
+
+
+def _custom_fields(issue: dict[str, Any], offset: int) -> Iterator[dict[str, Any]]:
+    names = issue.get("names") or {}
+    fields = issue.get("fields") or {}
+    keys = sorted(k for k, v in fields.items() if re.fullmatch(r"customfield_[0-9]+", k) and v is not None)
+    for index in range(offset, len(keys)):
+        key = keys[index]
+        value = fields[key]
+        if isinstance(value, dict) and value.get("type") == "doc":
+            value = _extract_adf_text(value)
+        yield {"id": key, "name": names.get(key, key), "value": value}
+
+
+def _comment_page(
+    data: dict[str, Any], offset: int, limit: int, budget: int, *, preview: bool = False,
+) -> tuple[list[dict[str, Any]], int | None]:
+    comments = data.get("comments") or []
+    more = offset + len(comments) < data.get("total", 0)
+    return record_page((_comment(row) for row in comments), offset, limit, budget, more=more, preview=preview)
+
+
 def _jira_get(
-    acc: AccountConfig, cred: Credential, transport: JsonTransport, key: str
-) -> list[WorkstationItem]:
+    acc: AccountConfig, cred: Credential, transport: JsonTransport, key: str, action: str, query: str,
+    offset: int, limit: int,
+) -> WorkstationItem:
     api_ver = "3" if acc.provider == "jira_cloud" else "2"
     safe_key = safe_path_segment(key, "Jira issue key")
-    data = transport.request_json(
-        acc,
-        cred,
-        "GET",
-        f"/rest/api/{api_ver}/issue/{safe_key}",
-        params={"fields": "summary,status,priority,assignee,updated,description"},
-    )
-    return [_jira_item(acc, data)] if isinstance(data, dict) else []
+    path = f"/rest/api/{api_ver}/issue/{safe_key}"
+    if action == "comments":
+        item, budget = detail_budget(_jira_item(acc, {"key": key}))
+        if query:
+            comment_id = safe_numeric_id(query, "Jira comment ID")
+            row = _comment(transport.request_json(acc, cred, "GET", f"{path}/comment/{comment_id}"))
+            body = row.pop("body")
+            return replace(item, extra=text_page(body, offset, budget, **row))
+        data = transport.request_json(
+            acc, cred, "GET", f"{path}/comment", params={"startAt": str(offset), "maxResults": str(limit)},
+        )
+        comments, next_offset = _comment_page(data, offset, limit, budget)
+        return replace(item, extra={"comments": comments, "offset": offset, "next_offset": next_offset})
+
+    if action == "links":
+        params = {"fields": "issuelinks"}
+    elif action == "fields":
+        if query and not re.fullmatch(r"customfield_[0-9]{1,20}", query):
+            raise ValueError("Jira fields --query requires a customfield_<number> ID")
+        params = {"fields": query or "*all,-comment,-worklog,-description,-attachment", "expand": "names"}
+    else:
+        params = {"fields": "*all,-worklog,-attachment", "expand": "names"}
+    issue = transport.request_json(acc, cred, "GET", path, params=params)
+    item, budget = detail_budget(_jira_item(acc, issue))
+    fields = issue.get("fields") or {}
+    if action == "links":
+        links, next_offset = record_page(_issue_links(acc, fields, offset), offset, limit, budget)
+        return replace(item, extra={"links": links, "offset": offset, "next_offset": next_offset})
+    if action == "fields":
+        if query:
+            field = next((f for f in _custom_fields(issue, 0) if f["id"] == query), None)
+            if field is None:
+                raise ValueError("Custom field is empty or unavailable")
+            value = field.pop("value")
+            if not isinstance(value, str):
+                value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            return replace(item, extra=text_page(value, offset, budget, **field))
+        values, next_offset = record_page(_custom_fields(issue, offset), offset, limit, budget)
+        return replace(item, extra={"fields": values, "offset": offset, "next_offset": next_offset})
+
+    room = budget // 3
+    embedded = fields.get("comment") or {}
+    comments, more_comments = _comment_page(embedded, embedded.get("startAt", 0), limit, room, preview=True)
+    links, more_links = record_page(_issue_links(acc, fields, 0), 0, limit, room, preview=True)
+    values, more_fields = record_page(_custom_fields(issue, 0), 0, limit, room, preview=True)
+    return replace(item, extra={
+        "comments": comments, "comments_next_offset": more_comments,
+        "links": links, "links_next_offset": more_links,
+        "fields": values, "fields_next_offset": more_fields,
+    })
 
 
 def _gitlab_issue_item(acc: AccountConfig, row: dict[str, Any]) -> WorkstationItem:
@@ -151,6 +245,7 @@ def run_tracker(
     item_id: str = "",
     body: str = "",
     limit: int = 20,
+    offset: int = 0,
 ) -> list[WorkstationItem]:
     if action == "draft-comment":
         acc.require_mode("draft")
@@ -184,10 +279,10 @@ def run_tracker(
         if action == "my-open":
             jql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"
             return _jira_search(acc, cred, transport, jql, limit)
-        if action == "get":
+        if action in {"get", "comments", "links", "fields"}:
             if not item_id:
-                raise ValueError("tracker get requires --id <ISSUE-KEY>")
-            return _jira_get(acc, cred, transport, item_id)
+                raise ValueError(f"tracker {action} requires --id <ISSUE-KEY>")
+            return [_jira_get(acc, cred, transport, item_id, action, query, offset, limit)]
     elif acc.provider == "gitlab_issues":
         if action in {"search", "my-open"}:
             params: dict[str, str] = {"per_page": str(limit), "state": "opened"}
