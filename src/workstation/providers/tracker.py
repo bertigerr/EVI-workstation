@@ -144,7 +144,7 @@ def _custom_fields(issue: dict[str, Any], offset: int) -> Iterator[dict[str, Any
 def _comment_page(
     data: dict[str, Any], offset: int, limit: int, budget: int, *, preview: bool = False,
 ) -> tuple[list[dict[str, Any]], int | None]:
-    comments = response_rows(data, "comments")
+    comments = [] if preview and "comments" not in data else response_rows(data, "comments")
     more = page_has_more(data, offset, len(comments), start_key="startAt", total_key="total", preview=preview)
     page, next_offset = record_page(
         (_comment(row) for row in comments), offset, limit, budget, more=more, preview=preview,
@@ -202,7 +202,7 @@ def _jira_get(
         return replace(item, extra={"fields": values, "offset": offset, "next_offset": next_offset})
 
     room = budget // 3
-    embedded = response_object(fields.get("comment") or {"comments": []}, "Jira comments")
+    embedded = response_object(fields.get("comment") or {}, "Jira comments")
     comments, more_comments = _comment_page(embedded, embedded.get("startAt", 0), limit, room, preview=True)
     links, more_links = record_page(_issue_links(acc, fields, 0), 0, limit, room, preview=True)
     values, more_fields = record_page(_custom_fields(issue, 0), 0, limit, room, preview=True)

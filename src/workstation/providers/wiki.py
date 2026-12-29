@@ -164,7 +164,7 @@ def _attachments(
     acc: AccountConfig, page_id: str, data: dict[str, Any], offset: int, limit: int, budget: int,
     *, preview: bool = False,
 ) -> tuple[list[dict[str, Any]], int | None]:
-    rows = response_rows(data, "results")
+    rows = [] if preview and "results" not in data else response_rows(data, "results")
     links = response_object(data.get("_links") or {}, "attachment page links")
     more = page_has_more(
         data, offset, len(rows), start_key="start", total_key="totalSize", has_next=bool(links.get("next")),
@@ -248,7 +248,7 @@ def _confluence_read(
         "format": "storage" if action == "storage" else "text", "version": (data.get("version") or {}).get("number"),
     }
     attachments = response_object(data.get("children") or {}, "Confluence children").get("attachment")
-    if isinstance(attachments, dict) and "results" in attachments:
+    if isinstance(attachments, dict) and ("results" in attachments or "totalSize" in attachments):
         room = budget // 3 if attachments.get("results") else 0
         extra["attachments"], extra["attachments_next_offset"] = _attachments(
             acc, safe_id, attachments, 0, limit, room, preview=True,

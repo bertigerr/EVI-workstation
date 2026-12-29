@@ -213,6 +213,20 @@ def test_confluence_rejects_broken_attachment_pages(data: object) -> None:
         run_wiki(acc, Credential("none"), tx, "attachments", item_id="42", offset=1)
 
 
+def test_total_only_previews_offer_the_first_page() -> None:
+    jira = AccountConfig("work", "tracker", "jira_dc", "https://site.test", "work")
+    tx = ReadOnlyTransport("/rest/api/2/issue/A-3", {"key": "A-3", "fields": {"comment": {"total": 2}}})
+    issue, = run_tracker(jira, Credential("none"), tx, "get", item_id="A-3")
+    assert _wire(issue, "get")["comments_next_offset"] == 0
+
+    wiki = AccountConfig("docs", "wiki", "confluence_dc", "https://site.test", "docs")
+    tx = ReadOnlyTransport("/rest/api/content/42", {
+        "id": "42", "body": {"storage": {"value": "Text"}}, "children": {"attachment": {"totalSize": 2}},
+    })
+    page, = run_wiki(wiki, Credential("none"), tx, "get", item_id="42")
+    assert _wire(page, "get")["attachments_next_offset"] == 0
+
+
 def test_partial_previews_allow_reading_from_the_beginning() -> None:
     jira = AccountConfig("work", "tracker", "jira_dc", "https://site.test", "work")
     tx = ReadOnlyTransport("/rest/api/2/issue/A-3", {
