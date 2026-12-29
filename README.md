@@ -22,7 +22,7 @@ Multiple accounts per domain are supported simultaneously (e.g., on-prem Conflue
 
 ## Offline Document Skills (No Credentials Required)
 
-In addition to the 6 brokered corporate connectors above, this repository ships two zero-dependency local skills that run offline inside `bwrap` without `.creds/`:
+In addition to six corporate skills and the optional MCP bridge, this repository ships two zero-dependency local skills that run offline inside `bwrap` without `.creds/`:
 
 - **`skills/pdf-reader`** — extract bounded text from local `.pdf` files (`pdftotext` when installed, stdlib fallback otherwise).
 - **`skills/doc-reader`** — extract bounded Markdown/text from `.docx`, `.xlsx`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.md`, `.txt` (pure stdlib).
@@ -60,7 +60,7 @@ python3 skills/tracker/scripts/run.py get --account corp_jira --id ENG-42
 
 With multiple accounts in one domain, set one `default = true`, pass `--account <id>`, or use `--account all` to query all of them. Check `meta.account_errors` for partial failures even when `ok` is true.
 
-**4. Connect to EVI (optional).** [Install EVI](https://github.com/bertigerr/EVI-core#quick-start-2-minutes) and run `evi init` if you haven't set up a profile yet. Stop any running Entity service. Review `skills/` and [workbench.toml](workbench.toml) in this checkout. The following command authorizes **all six** declared skills to run on the host with access to workbench credentials:
+**4. Connect to EVI (optional).** [Install EVI](https://github.com/bertigerr/EVI-core#quick-start-2-minutes) and run `evi init` if you haven't set up a profile yet. Stop any running Entity service. Review `skills/` and [workbench.toml](workbench.toml) in this checkout. Mounting alone grants no broker access. The following command explicitly authorizes **all seven** declared skills, including `mcp`, to run on the host with access to workbench credentials:
 
 ```bash
 evi workbench mount . --approve-brokers
@@ -73,6 +73,39 @@ broker_skills = ["workstation/workstation", "workstation/tracker"]
 ```
 
 Start `evi` or `evi up --ui` to load the new configuration. If you already had an active conversation, use `/rotate` in the terminal chat to refresh the assistant's list of skills.
+
+## Optional local MCP bridge
+
+`skills/mcp` is a standard-library client for local stdio MCP servers. **Nothing is enabled by default.** To use it through EVI, approve `workstation/mcp` in `[security].broker_skills` and configure the allowed servers and tools below. Existing node skill policies still apply. Direct script runs are operator actions outside EVI policy.
+
+Create `.creds/mcp.servers.json` as the operator (directory `0700`, file `0600`, no symlinks). Use a fixed absolute executable and literal arguments. For example, with an audited catalog server installed locally:
+
+```json
+{
+  "servers": {
+    "catalog": {
+      "argv": ["/opt/catalog/bin/server", "--stdio"],
+      "tools": {"lookup": true},
+      "timeout_sec": 15,
+      "env": {
+        "CATALOG_TOKEN": {"auth_ref": "catalog", "field": "token"}
+      }
+    }
+  }
+}
+```
+
+- Configure up to 32 server IDs and 64 exact tool names per server. These grants apply to **all inputs** of that tool. Never grant a generic command runner, unrestricted file access, or a tool with effects you cannot authorize. Scripts run as the operator, not inside a sandbox. Keep executables and their dependencies outside writable task directories. Never put secrets in `argv`.
+- Omit `env` for an unauthenticated server. The example maps only the `token` from `.creds/catalog.json` using Workstation credential resolution. Supported fields: `token`, `password`, `username`, `user_id`. Use `TOKEN`, `PAT`, `API_KEY`, `API_ID`, `API_HASH`, `SESSION`, `SECRET`, `PASSWORD`, `USERNAME` or `USER_ID`, optionally with an uppercase prefix such as `CATALOG_`. The child gets a fresh working directory and `HOME`, a fixed `PATH`, and only the mapped fields, not the broker or shell environment.
+- `servers` reads aliases only. Each `list` or `call` starts one server, initializes it, performs the request and closes the session. `timeout_sec` is optional (1–45 seconds, default 15). The session reads at most 256 KiB from stdout. Stderr and server error details are not returned.
+
+```bash
+python3 skills/mcp/scripts/run.py servers
+python3 skills/mcp/scripts/run.py list --server catalog
+python3 skills/mcp/scripts/run.py call --server catalog --tool lookup --arguments '{"query":"sample"}'
+```
+
+For `list`, inspect `items[].extra.inputSchema`; add `--tool lookup` to narrow large catalogs. For `call`, pass one non-secret JSON object (up to 16 KiB, `{}` for no inputs). Text blocks and structured results are in `items[].extra.text` and `items[].extra.structuredContent`. Check `truncated` for omitted data, including non-text blocks or oversized schemas and results. Calls can have side effects even if a response times out. Verify the outcome before retrying.
 
 ## UI & Kernel Contract (`evi.workstation.v1`)
 
